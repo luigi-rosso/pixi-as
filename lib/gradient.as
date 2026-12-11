@@ -1,0 +1,73 @@
+import { Gradient, GradientStop } from "rive/paint";
+import { Vector } from "rive/vector";
+import { colorOf, toRiveColor } from "./color";
+import { Bounds, Point } from "./math";
+
+export class ColorStop {
+    offset: f64 = 0;
+    color: f64 = 0xffffff;
+    alpha: f64 = 1;
+}
+
+export class FillGradientOptions {
+    type: string = "linear";
+    start: Point? = null;
+    end: Point? = null;
+    center: Point? = null;
+    innerRadius: f64 = 0;
+    outerCenter: Point? = null;
+    outerRadius: f64 = 0.5;
+    colorStops: Array<ColorStop> = [];
+    // local measures in the filled shape's bounds, 0 to 1; global in pixels.
+    textureSpace: string = "local";
+}
+
+export class FillGradient {
+    type: string = "linear";
+    start: Point = new Point(0, 0);
+    end: Point = new Point(0, 1);
+    center: Point = new Point(0.5, 0.5);
+    outerRadius: f64 = 0.5;
+    colorStops: Array<ColorStop> = [];
+    textureSpace: string = "local";
+
+    constructor(options: FillGradientOptions? = null) {
+        if (options == null) return;
+        this.type = options.type;
+        if (options.start != null) this.start.copyFrom(options.start!);
+        if (options.end != null) this.end.copyFrom(options.end!);
+        if (options.outerCenter != null) this.center.copyFrom(options.outerCenter!);
+        else if (options.center != null) this.center.copyFrom(options.center!);
+        this.outerRadius = options.outerRadius;
+        this.colorStops = options.colorStops;
+        this.textureSpace = options.textureSpace;
+    }
+
+    addColorStop<T>(offset: f64, color: T): FillGradient {
+        this.colorStops.push({ offset, color: colorOf<T>(color) });
+        return this;
+    }
+
+    // The Rive gradient for a shape that covers these bounds.
+    build(bounds: Bounds): Gradient {
+        let local = this.textureSpace == "local";
+        let x = local ? bounds.x : 0;
+        let y = local ? bounds.y : 0;
+        let w = local ? bounds.width : 1;
+        let h = local ? bounds.height : 1;
+        let sorted = this.colorStops.slice(0);
+        sorted.sort((a, b) => <i32>Math.sign(a.offset - b.offset));
+        let stops: Array<GradientStop> = [];
+        for (let i = 0; i < sorted.length; i++) {
+            stops.push(GradientStop(<f32>sorted[i].offset, toRiveColor(sorted[i].color, sorted[i].alpha)));
+        }
+        if (this.type == "radial") {
+            return Gradient.radial(
+                Vector.xy(<f32>(x + this.center.x * w), <f32>(y + this.center.y * h)),
+                <f32>(this.outerRadius * Math.max(w, h)), stops);
+        }
+        return Gradient.linear(
+            Vector.xy(<f32>(x + this.start.x * w), <f32>(y + this.start.y * h)),
+            Vector.xy(<f32>(x + this.end.x * w), <f32>(y + this.end.y * h)), stops);
+    }
+}

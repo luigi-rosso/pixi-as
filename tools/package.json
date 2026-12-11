@@ -1,0 +1,10 @@
+{
+  "name": "pixi-as-tools",
+  "private": true,
+  "type": "module",
+  "description": "Ports PixiJS TypeScript sources to AnimaScript over the pixi-as library",
+  "dependencies": {
+    "pixi.js": "^8.23.0",
+    "typescript": "^5.9.0"
+  }
+}
