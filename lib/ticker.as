@@ -67,7 +67,6 @@ export class Ticker {
         this.started = false;
     }
 
-    // Runs one frame of `seconds`; the host calls this.
     update(seconds: f64): void {
         if (!this.started) return;
         let elapsed = seconds * 1000;

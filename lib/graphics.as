@@ -1,28 +1,32 @@
 import { Renderer } from "rive/renderer";
 import { BlendMode, Paint, PaintStyle, StrokeCap, StrokeJoin } from "rive/paint";
-import { FillRule, Path } from "rive/path";
+import { Path } from "rive/path";
 import { Vector } from "rive/vector";
+import { ImageSampler, ImageWrap, TriangleBuffer, VertexBuffer } from "rive/image";
 import { Container } from "./container";
 import { parseColor, toRiveColor } from "./color";
 import { FillGradient } from "./gradient";
 import { Bounds, Matrix, Point, pointInPolygon } from "./math";
+import { drawSVG } from "./svg";
+import { OpacityScope, Texture } from "./texture";
 
 export class FillStyle {
     color: f64 = 0xffffff;
     alpha: f64 = 1;
     fill: FillGradient? = null;
+    texture: Texture? = null;
+    matrix: Matrix? = null;
+    // "local" stretches the texture over the shape, "global" tiles it at its own size.
+    textureSpace: string = "local";
 }
 
-export class StrokeStyle {
+export class StrokeStyle extends FillStyle {
     width: f64 = 1;
-    color: f64 = 0xffffff;
-    alpha: f64 = 1;
     alignment: f64 = 0.5;
     miterLimit: f64 = 10;
     cap: string = "butt";
     join: string = "miter";
     pixelLine: bool = false;
-    fill: FillGradient? = null;
 }
 
 const VERB_MOVE: u8 = 0;
@@ -45,7 +49,6 @@ export class GraphicsPath {
     lastY: f64 = 0;
     startX: f64 = 0;
     startY: f64 = 0;
-    // Whether a contour is open to draw into.
     open: bool = false;
 
     private flat: Array<Array<f64>>? = null;
@@ -78,7 +81,6 @@ export class GraphicsPath {
     }
 
     moveTo(x: f64, y: f64): void {
-        // A move right after a move replaces it.
         if (this.verbs.length > 0 && this.verbs[this.verbs.length - 1] == VERB_MOVE) {
             this.coords[this.coords.length - 2] = x;
             this.coords[this.coords.length - 1] = y;
@@ -144,6 +146,16 @@ export class GraphicsPath {
         this.flat = null;
     }
 
+    addPath(other: GraphicsPath): void {
+        appendPath(this, other);
+        this.lastX = other.lastX;
+        this.lastY = other.lastY;
+        this.startX = other.startX;
+        this.startY = other.startY;
+        this.open = other.open;
+        this.flat = null;
+    }
+
     rect(x: f64, y: f64, w: f64, h: f64): void {
         this.moveTo(x, y);
         this.lineTo(x + w, y);
@@ -191,7 +203,6 @@ export class GraphicsPath {
         if (close) this.close();
     }
 
-    // As canvas arc: joins from the current point, then sweeps.
     arc(cx: f64, cy: f64, radius: f64, startAngle: f64, endAngle: f64, counterclockwise: bool): void {
         let sweep = endAngle - startAngle;
         let full = Math.PI * 2;
@@ -228,7 +239,6 @@ export class GraphicsPath {
         }
     }
 
-    // As canvas arcTo: rounds the corner at (x1, y1) on the way to (x2, y2).
     arcTo(x1: f64, y1: f64, x2: f64, y2: f64, radius: f64): void {
         this.ensureOpen();
         let x0 = this.lastX;
@@ -263,7 +273,6 @@ export class GraphicsPath {
         this.arc(ccx, ccy, radius, start, end, cross > 0);
     }
 
-    // Every contour as a polyline, curves stepped.
     flatten(): Array<Array<f64>> {
         let existing = this.flat;
         if (existing != null) return existing;
@@ -342,32 +351,87 @@ export class GraphicsPath {
         return this.closedFlags[index];
     }
 
-    addTo(path: Path, matrix: Matrix? = null): void {
-        let c = 0;
+    // A path fills where it winds clockwise, so every contour goes in
+    // clockwise, or counterclockwise to cut a hole.
+    addTo(path: Path, matrix: Matrix? = null, hole: bool = false): void {
+        let mirrored = matrix != null && matrix.a * matrix.d - matrix.b * matrix.c < 0;
         let p = new Point();
-        for (let i = 0; i < this.verbs.length; i++) {
+        let verb = 0;
+        let coord = 0;
+        while (verb < this.verbs.length) {
+            let end = verb + 1;
+            let coordEnd = coord + 2;
+            while (end < this.verbs.length && this.verbs[end] != VERB_MOVE) {
+                coordEnd += verbCoords(this.verbs[end]);
+                end++;
+            }
+            let clockwise = (this.signedArea(coord, coordEnd) >= 0) != mirrored;
+            if (clockwise != hole) {
+                this.addContour(path, matrix, p, verb, end, coord);
+            } else {
+                this.addContourReversed(path, matrix, p, verb, end, coordEnd);
+            }
+            verb = end;
+            coord = coordEnd;
+        }
+    }
+
+    // Positive when the points wind clockwise with y pointing down.
+    private signedArea(from: i32, to: i32): f64 {
+        let area: f64 = 0;
+        let px = this.coords[to - 2];
+        let py = this.coords[to - 1];
+        for (let i = from; i < to; i += 2) {
+            let x = this.coords[i];
+            let y = this.coords[i + 1];
+            area += px * y - x * py;
+            px = x;
+            py = y;
+        }
+        return area;
+    }
+
+    private addContour(path: Path, matrix: Matrix?, p: Point, from: i32, to: i32, coord: i32): void {
+        let c = coord;
+        for (let i = from; i < to; i++) {
             let verb = this.verbs[i];
             if (verb == VERB_MOVE) {
                 path.moveTo(mapped(this.coords[c], this.coords[c + 1], matrix, p));
-                c += 2;
             } else if (verb == VERB_LINE) {
                 path.lineTo(mapped(this.coords[c], this.coords[c + 1], matrix, p));
-                c += 2;
             } else if (verb == VERB_QUAD) {
                 let control = mapped(this.coords[c], this.coords[c + 1], matrix, p);
-                let end = mapped(this.coords[c + 2], this.coords[c + 3], matrix, p);
-                path.quadTo(control, end);
-                c += 4;
+                path.quadTo(control, mapped(this.coords[c + 2], this.coords[c + 3], matrix, p));
             } else if (verb == VERB_CUBIC) {
                 let c1 = mapped(this.coords[c], this.coords[c + 1], matrix, p);
                 let c2 = mapped(this.coords[c + 2], this.coords[c + 3], matrix, p);
-                let end = mapped(this.coords[c + 4], this.coords[c + 5], matrix, p);
-                path.cubicTo(c1, c2, end);
-                c += 6;
+                path.cubicTo(c1, c2, mapped(this.coords[c + 4], this.coords[c + 5], matrix, p));
             } else {
                 path.close();
             }
+            c += verbCoords(verb);
         }
+    }
+
+    private addContourReversed(path: Path, matrix: Matrix?, p: Point, from: i32, to: i32, coordEnd: i32): void {
+        let closed = this.verbs[to - 1] == VERB_CLOSE;
+        let c = coordEnd;
+        path.moveTo(mapped(this.coords[c - 2], this.coords[c - 1], matrix, p));
+        for (let i = to - 1; i > from; i--) {
+            let verb = this.verbs[i];
+            // Each segment ends where the one before it ended.
+            c -= verbCoords(verb);
+            let start = mapped(this.coords[c - 2], this.coords[c - 1], matrix, p);
+            if (verb == VERB_LINE) {
+                path.lineTo(start);
+            } else if (verb == VERB_QUAD) {
+                path.quadTo(mapped(this.coords[c], this.coords[c + 1], matrix, p), start);
+            } else if (verb == VERB_CUBIC) {
+                let c2 = mapped(this.coords[c + 2], this.coords[c + 3], matrix, p);
+                path.cubicTo(c2, mapped(this.coords[c], this.coords[c + 1], matrix, p), start);
+            }
+        }
+        if (closed) path.close();
     }
 
     containsPoint(x: f64, y: f64): bool {
@@ -378,7 +442,6 @@ export class GraphicsPath {
         return false;
     }
 
-    // Whether a point is within `distance` of the outline.
     nearOutline(x: f64, y: f64, distance: f64): bool {
         let contours = this.flatten();
         let limit = distance * distance;
@@ -409,6 +472,13 @@ export class GraphicsPath {
     }
 }
 
+function verbCoords(verb: u8): i32 {
+    if (verb == VERB_CLOSE) return 0;
+    if (verb == VERB_QUAD) return 4;
+    if (verb == VERB_CUBIC) return 6;
+    return 2;
+}
+
 function mapped(x: f64, y: f64, matrix: Matrix?, scratch: Point): Vector {
     if (matrix == null) return Vector.xy(<f32>x, <f32>y);
     matrix.apply(scratch.set(x, y), scratch);
@@ -432,8 +502,16 @@ class Instruction {
     hole: GraphicsPath? = null;
     paint: Paint = new Paint();
     strokeWidth: f64 = 0;
+    miterLimit: f64 = 0;
     path: Path? = null;
     gradient: FillGradient? = null;
+    texture: Texture? = null;
+    isImage: bool = false;
+    tint: f64 = 0xffffff;
+    alpha: f64 = 1;
+    // Where an image sits, or where each point of a shape reads its texture.
+    matrix: Matrix = new Matrix();
+    mesh: TextureMesh? = null;
 
     constructor(isStroke: bool, geometry: GraphicsPath) {
         this.isStroke = isStroke;
@@ -449,88 +527,79 @@ export class Graphics extends Container {
     // Path calls since the last fill or stroke; zero lets a stroke share
     // the path the fill before it used.
     private tick: i32 = 0;
-
-    // Path building
+    private transformValue: Matrix? = null;
+    private transformStack: Array<Matrix?> = [];
+    // How many of the active path's coordinates the transform has moved.
+    private placed: i32 = 0;
 
     moveTo(x: f64, y: f64): Graphics {
         this.active.moveTo(x, y);
-        this.tick++;
-        return this;
+        return this.touch();
     }
 
     lineTo(x: f64, y: f64): Graphics {
         this.active.lineTo(x, y);
-        this.tick++;
-        return this;
+        return this.touch();
     }
 
     quadraticCurveTo(cpx: f64, cpy: f64, x: f64, y: f64): Graphics {
         this.active.quadTo(cpx, cpy, x, y);
-        this.tick++;
-        return this;
+        return this.touch();
     }
 
     bezierCurveTo(cp1x: f64, cp1y: f64, cp2x: f64, cp2y: f64, x: f64, y: f64): Graphics {
         this.active.cubicTo(cp1x, cp1y, cp2x, cp2y, x, y);
-        this.tick++;
-        return this;
+        return this.touch();
     }
 
     arc(x: f64, y: f64, radius: f64, startAngle: f64, endAngle: f64, counterclockwise: bool = false): Graphics {
         this.active.arc(x, y, radius, startAngle, endAngle, counterclockwise);
-        this.tick++;
-        return this;
+        return this.touch();
     }
 
     arcTo(x1: f64, y1: f64, x2: f64, y2: f64, radius: f64): Graphics {
         this.active.arcTo(x1, y1, x2, y2, radius);
-        this.tick++;
-        return this;
+        return this.touch();
     }
 
     closePath(): Graphics {
         this.active.close();
-        this.tick++;
-        return this;
+        return this.touch();
     }
 
     beginPath(): Graphics {
         this.active = new GraphicsPath();
+        this.placed = 0;
         return this;
     }
 
     rect(x: f64, y: f64, w: f64, h: f64): Graphics {
         this.active.rect(x, y, w, h);
-        this.tick++;
-        return this;
+        return this.touch();
     }
 
     roundRect(x: f64, y: f64, w: f64, h: f64, radius: f64 = 0): Graphics {
         this.active.roundRect(x, y, w, h, radius);
-        this.tick++;
-        return this;
+        return this.touch();
     }
 
     circle(x: f64, y: f64, radius: f64): Graphics {
         this.active.ellipse(x, y, radius, radius);
-        this.tick++;
-        return this;
+        return this.touch();
     }
 
     ellipse(x: f64, y: f64, radiusX: f64, radiusY: f64): Graphics {
         this.active.ellipse(x, y, radiusX, radiusY);
-        this.tick++;
-        return this;
+        return this.touch();
     }
 
     poly(points: Array<f64>, close: bool = true): Graphics {
         this.active.poly(points, close);
-        this.tick++;
-        return this;
+        return this.touch();
     }
 
-    regularPoly(x: f64, y: f64, radius: f64, sides: i32, rotation: f64 = 0): Graphics {
-        let count = sides < 3 ? 3 : sides;
+    regularPoly(x: f64, y: f64, radius: f64, sides: f64, rotation: f64 = 0): Graphics {
+        let count = sides < 3 ? 3 : <i32>sides;
         let startAngle = -Math.PI / 2 + rotation;
         let delta = (Math.PI * 2) / <f64>count;
         let points: Array<f64> = [];
@@ -542,10 +611,32 @@ export class Graphics extends Container {
         return this.poly(points, true);
     }
 
-    star(x: f64, y: f64, points: i32, radius: f64, innerRadius: f64 = 0, rotation: f64 = 0): Graphics {
+    roundPoly(x: f64, y: f64, radius: f64, sides: f64, corner: f64, rotation: f64 = 0): Graphics {
+        let count = sides < 3 ? 3 : <i32>sides;
+        if (corner <= 0) return this.regularPoly(x, y, radius, sides, rotation);
+        let cut = Math.min(corner, radius * Math.sin(Math.PI / <f64>count) - 0.001);
+        let startAngle = -Math.PI / 2 + rotation;
+        let delta = (Math.PI * 2) / <f64>count;
+        let internal = (<f64>(count - 2) * Math.PI) / <f64>count / 2;
+        for (let i = 0; i < count; i++) {
+            let angle = <f64>i * delta + startAngle;
+            let x0 = x + radius * Math.cos(angle);
+            let y0 = y + radius * Math.sin(angle);
+            let before = angle + Math.PI + internal;
+            let after = angle - Math.PI - internal;
+            let x1 = x0 + cut * Math.cos(before);
+            let y1 = y0 + cut * Math.sin(before);
+            if (i == 0) this.moveTo(x1, y1);
+            else this.lineTo(x1, y1);
+            this.quadraticCurveTo(x0, y0, x0 + cut * Math.cos(after), y0 + cut * Math.sin(after));
+        }
+        return this.closePath();
+    }
+
+    star(x: f64, y: f64, points: f64, radius: f64, innerRadius: f64 = 0, rotation: f64 = 0): Graphics {
         let inner = innerRadius == 0 ? radius / 2 : innerRadius;
         let startAngle = -Math.PI / 2 + rotation;
-        let count = points * 2;
+        let count = <i32>points * 2;
         let delta = (Math.PI * 2) / <f64>count;
         let polygon: Array<f64> = [];
         for (let i = 0; i < count; i++) {
@@ -557,7 +648,96 @@ export class Graphics extends Container {
         return this.poly(polygon, true);
     }
 
-    // Styles
+    path(path: GraphicsPath): Graphics {
+        this.active.addPath(path);
+        return this.touch();
+    }
+
+    svg(text: string): Graphics {
+        drawSVG(this, text);
+        return this;
+    }
+
+    static from(context: Graphics): Graphics {
+        let graphics = new Graphics();
+        graphics.instructions = context.instructions;
+        return graphics;
+    }
+
+    // Transform, as Pixi's GraphicsContext has it. Container owns the names
+    // scale and rotation, so these carry Graphics' own longer names.
+
+    private place(coords: Array<f64>, from: i32): void {
+        let matrix = this.transformValue;
+        if (matrix == null) return;
+        let p = new Point();
+        for (let i = from; i + 1 < coords.length; i += 2) {
+            matrix.apply(p.set(coords[i], coords[i + 1]), p);
+            coords[i] = p.x;
+            coords[i + 1] = p.y;
+        }
+    }
+
+    private touch(): Graphics {
+        this.place(this.active.coords, this.placed);
+        this.placed = this.active.coords.length;
+        this.tick++;
+        return this;
+    }
+
+    private get ownTransform(): Matrix {
+        let matrix = this.transformValue;
+        if (matrix == null) {
+            matrix = new Matrix();
+            this.transformValue = matrix;
+        }
+        return matrix;
+    }
+
+    translateTransform(x: f64, y: f64 = NaN): Graphics {
+        this.ownTransform.append(new Matrix(1, 0, 0, 1, x, isNaN(y) ? x : y));
+        return this;
+    }
+
+    scaleTransform(x: f64, y: f64 = NaN): Graphics {
+        this.ownTransform.append(new Matrix(x, 0, 0, isNaN(y) ? x : y, 0, 0));
+        return this;
+    }
+
+    rotateTransform(angle: f64): Graphics {
+        this.ownTransform.append(new Matrix().rotate(angle));
+        return this;
+    }
+
+    transform(matrix: Matrix): Graphics {
+        this.ownTransform.append(matrix);
+        return this;
+    }
+
+    setTransform(matrix: Matrix): Graphics {
+        this.transformValue = matrix.clone();
+        return this;
+    }
+
+    getTransform(): Matrix {
+        return this.ownTransform;
+    }
+
+    resetTransform(): Graphics {
+        this.transformValue = null;
+        return this;
+    }
+
+    save(): Graphics {
+        let matrix = this.transformValue;
+        this.transformStack.push(matrix != null ? matrix.clone() : null);
+        return this;
+    }
+
+    restore(): Graphics {
+        if (this.transformStack.length > 0) this.transformValue = this.transformStack.pop();
+        return this;
+    }
 
     get fillStyle(): FillStyle { return this.fillStyleValue; }
     get strokeStyle(): StrokeStyle { return this.strokeStyleValue; }
@@ -588,12 +768,11 @@ export class Graphics extends Container {
         return this;
     }
 
-    // Painting
-
     private takePath(wantStroke: bool): GraphicsPath? {
         let count = this.instructions.length;
-        if (this.tick == 0 && count > 0 && this.instructions[count - 1].isStroke != wantStroke) {
-            return this.instructions[count - 1].geometry;
+        if (this.tick == 0 && count > 0) {
+            let last = this.instructions[count - 1];
+            if (last.isStroke != wantStroke && !last.isImage) return last.geometry;
         }
         if (this.active.isEmpty) return null;
         return this.active.clone();
@@ -606,6 +785,7 @@ export class Graphics extends Container {
         this.active.lastX = x;
         this.active.lastY = y;
         this.tick = 0;
+        this.placed = 0;
     }
 
     fill<T = FillStyle?>(style: T = null, alpha: f64 = NaN): Graphics {
@@ -617,6 +797,7 @@ export class Graphics extends Container {
         paint.style = PaintStyle.fill;
         paint.color = toRiveColor(this.fillStyleValue.color, this.fillStyleValue.alpha);
         instruction.gradient = this.fillStyleValue.fill;
+        this.paintTexture(instruction, this.fillStyleValue, 0);
         this.instructions.push(instruction);
         this.nextPath();
         return this;
@@ -629,6 +810,7 @@ export class Graphics extends Container {
         let s = this.strokeStyleValue;
         let instruction = new Instruction(true, geometry);
         instruction.strokeWidth = s.width;
+        if (s.join == "miter") instruction.miterLimit = s.miterLimit;
         let paint = instruction.paint;
         paint.style = PaintStyle.stroke;
         paint.color = toRiveColor(s.color, s.alpha);
@@ -636,12 +818,42 @@ export class Graphics extends Container {
         paint.cap = s.cap == "round" ? StrokeCap.round : s.cap == "square" ? StrokeCap.square : StrokeCap.butt;
         paint.join = s.join == "round" ? StrokeJoin.round : s.join == "bevel" ? StrokeJoin.bevel : StrokeJoin.miter;
         instruction.gradient = s.fill;
+        this.paintTexture(instruction, s, s.width);
         this.instructions.push(instruction);
         this.nextPath();
         return this;
     }
 
-    // Cuts the current path out of the fill or stroke before it.
+    private paintTexture(instruction: Instruction, style: FillStyle, pad: f64): void {
+        let texture = style.texture;
+        if (texture == null || style.fill != null) return;
+        instruction.texture = texture;
+        instruction.tint = style.color;
+        instruction.alpha = style.alpha;
+        let bounds = new Bounds();
+        instruction.geometry.addBounds(bounds, null, pad);
+        instruction.matrix = textureMatrix(texture, style, bounds);
+    }
+
+    texture(texture: Texture, tint: f64 = 0xffffff, dx: f64 = 0, dy: f64 = 0, dw: f64 = NaN, dh: f64 = NaN): Graphics {
+        let width = isNaN(dw) ? texture.width : dw;
+        let height = isNaN(dh) ? texture.height : dh;
+        let outline = new GraphicsPath();
+        outline.rect(dx, dy, width, height);
+        let instruction = new Instruction(false, outline);
+        instruction.isImage = true;
+        instruction.texture = texture;
+        instruction.tint = tint;
+        instruction.alpha = this.fillStyleValue.alpha;
+        let matrix = instruction.matrix;
+        matrix.scale(width / texture.width, height / texture.height).translate(dx, dy);
+        let transform = this.transformValue;
+        if (transform != null) matrix.prepend(transform);
+        this.place(outline.coords, 0);
+        this.instructions.push(instruction);
+        return this;
+    }
+
     cut(): Graphics {
         let hole = this.active.clone();
         for (let i = 0; i < 2; i++) {
@@ -665,10 +877,10 @@ export class Graphics extends Container {
         this.instructions = [];
         this.active = new GraphicsPath();
         this.tick = 0;
+        this.placed = 0;
+        this.transformValue = null;
         return this;
     }
-
-    // Container
 
     override addOwnBounds(bounds: Bounds, matrix: Matrix?): void {
         for (let i = 0; i < this.instructions.length; i++) {
@@ -680,6 +892,7 @@ export class Graphics extends Container {
     override containsPoint(point: Point): bool {
         for (let i = this.instructions.length - 1; i >= 0; i--) {
             let instruction = this.instructions[i];
+            if (instruction.isImage) continue;
             if (instruction.isStroke) {
                 if (instruction.geometry.nearOutline(point.x, point.y, instruction.strokeWidth / 2)) return true;
             } else if (instruction.geometry.containsPoint(point.x, point.y)) {
@@ -690,30 +903,31 @@ export class Graphics extends Container {
         return false;
     }
 
-    override addClipGeometry(clip: Path, matrix: Matrix): void {
-        clip.fillRule = FillRule.nonZero;
+    override addClipGeometry(clip: Path, matrix: Matrix, hole: bool = false): void {
         for (let i = 0; i < this.instructions.length; i++) {
             let instruction = this.instructions[i];
-            if (!instruction.isStroke) instruction.geometry.addTo(clip, matrix);
+            if (instruction.isStroke || instruction.isImage) continue;
+            instruction.geometry.addTo(clip, matrix, hole);
+            let cut = instruction.hole;
+            if (cut != null) cut.addTo(clip, matrix, !hole);
         }
-        super.addClipGeometry(clip, matrix);
+        super.addClipGeometry(clip, matrix, hole);
     }
 
     override renderSelf(renderer: Renderer, blend: BlendMode): void {
         for (let i = 0; i < this.instructions.length; i++) {
             let instruction = this.instructions[i];
+            let texture = instruction.texture;
+            if (texture != null && (instruction.isImage || instruction.isStroke)) {
+                drawTextured(renderer, blend, instruction, texture, null);
+                continue;
+            }
             let path = instruction.path;
             if (path == null) {
                 path = new Path();
                 let hole = instruction.hole;
-                if (hole != null) {
-                    path.fillRule = FillRule.evenOdd;
-                    instruction.geometry.addTo(path);
-                    hole.addTo(path);
-                } else {
-                    path.fillRule = FillRule.nonZero;
-                    instruction.geometry.addTo(path);
-                }
+                instruction.geometry.addTo(path);
+                if (hole != null) hole.addTo(path, null, true);
                 instruction.path = path;
                 // The stroke that shares this geometry draws the same path.
                 if (i + 1 < this.instructions.length && this.instructions[i + 1].geometry == instruction.geometry
@@ -727,11 +941,148 @@ export class Graphics extends Container {
                 instruction.geometry.addBounds(bounds, null, 0);
                 instruction.paint.gradient = gradient.build(bounds);
             }
+            if (texture != null) {
+                drawTextured(renderer, blend, instruction, texture, path);
+                continue;
+            }
             if (instruction.paint.blendMode != blend) instruction.paint.blendMode = blend;
             renderer.drawPath(path, instruction.paint);
         }
     }
 }
+
+class TextureMesh {
+    vertices: VertexBuffer = new VertexBuffer();
+    uvs: VertexBuffer = new VertexBuffer();
+    triangles: TriangleBuffer = new TriangleBuffer();
+    private count: u32 = 0;
+
+    constructor(private matrix: Matrix) {}
+
+    add(x: f64, y: f64): u32 {
+        this.vertices.add(Vector.xy(<f32>x, <f32>y));
+        let uv = this.matrix.apply(new Point(x, y));
+        this.uvs.add(Vector.xy(<f32>uv.x, <f32>uv.y));
+        return this.count++;
+    }
+
+    quad(x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64): void {
+        let first = this.add(x0, y0);
+        this.add(x1, y1);
+        this.add(x2, y2);
+        this.add(x3, y3);
+        this.triangles.add(first, first + 1, first + 2);
+        this.triangles.add(first, first + 2, first + 3);
+    }
+}
+
+function textureMatrix(texture: Texture, style: FillStyle, bounds: Bounds): Matrix {
+    let matrix = new Matrix();
+    let own = style.matrix;
+    if (own != null) matrix.copyFrom(own).invert();
+    if (style.textureSpace == "local") {
+        let sx = 1 / (bounds.maxX - bounds.minX);
+        let sy = 1 / (bounds.maxY - bounds.minY);
+        return matrix.append(new Matrix(sx, 0, 0, sy, -bounds.minX * sx, -bounds.minY * sy));
+    }
+    let frame = texture.frame;
+    return matrix.translate(frame.x, frame.y).scale(1 / texture.source.width, 1 / texture.source.height);
+}
+
+// A quad over everything the shape covers, for the path to clip.
+function fillMesh(instruction: Instruction): TextureMesh {
+    let mesh = new TextureMesh(instruction.matrix);
+    let b = new Bounds();
+    instruction.geometry.addBounds(b, null, 0);
+    mesh.quad(b.minX, b.minY, b.maxX, b.minY, b.maxX, b.maxY, b.minX, b.maxY);
+    return mesh;
+}
+
+// A stroke as triangles: a quad a segment, and a wedge on the outside of
+// each corner, pointed while the miter limit allows.
+function strokeMesh(instruction: Instruction): TextureMesh {
+    let mesh = new TextureMesh(instruction.matrix);
+    let half = instruction.strokeWidth / 2;
+    let contours = instruction.geometry.flatten();
+    for (let c = 0; c < contours.length; c++) {
+        let line = contours[c];
+        let closed = instruction.geometry.contourClosed(c);
+        let count = line.length / 2;
+        let segments = closed ? count : count - 1;
+        let nx: f64 = 0;
+        let ny: f64 = 0;
+        let firstX: f64 = 0;
+        let firstY: f64 = 0;
+        let drawn = 0;
+        // One more turn of a closed contour joins its last segment to its first.
+        for (let i = 0; i < segments + (closed ? 1 : 0); i++) {
+            let a = (i % count) * 2;
+            let b = ((i + 1) % count) * 2;
+            let dx = line[b] - line[a];
+            let dy = line[b + 1] - line[a + 1];
+            let length = Math.sqrt(dx * dx + dy * dy);
+            if (length == 0) continue;
+            let mx = (-dy / length) * half;
+            let my = (dx / length) * half;
+            if (drawn > 0) {
+                let side: f64 = nx * my - ny * mx > 0 ? -1 : 1;
+                let px = line[a];
+                let py = line[a + 1];
+                let ax = px + side * nx;
+                let ay = py + side * ny;
+                let bx = px + side * mx;
+                let by = py + side * my;
+                let spread = 1 + (nx * mx + ny * my) / (half * half);
+                if (spread > 0 && Math.sqrt(2 / spread) <= instruction.miterLimit) {
+                    mesh.quad(px, py, ax, ay, px + side * (nx + mx) / spread, py + side * (ny + my) / spread, bx, by);
+                } else {
+                    mesh.quad(px, py, ax, ay, bx, by, bx, by);
+                }
+            } else {
+                firstX = mx;
+                firstY = my;
+            }
+            if (i < segments) {
+                mesh.quad(
+                    line[a] + mx, line[a + 1] + my, line[b] + mx, line[b + 1] + my,
+                    line[b] - mx, line[b + 1] - my, line[a] - mx, line[a + 1] - my);
+            }
+            nx = mx;
+            ny = my;
+            drawn++;
+        }
+    }
+    return mesh;
+}
+
+function drawTextured(renderer: Renderer, blend: BlendMode, instruction: Instruction, texture: Texture, clip: Path?): void {
+    let image = texture.source.image;
+    if (image == null || !texture.source.loaded) return;
+    renderer.save();
+    let faded = instruction.alpha < 1;
+    if (faded) renderer.modulateOpacity(<f32>instruction.alpha);
+    if (instruction.tint != 0xffffff) renderer.modulateColor(toRiveColor(instruction.tint, 1));
+    if (instruction.isImage) {
+        renderer.transform(instruction.matrix.toMat2D());
+        if (faded) OpacityScope.depth++;
+        texture.drawFrame(renderer, blend);
+        if (faded) OpacityScope.depth--;
+    } else {
+        if (clip != null) renderer.clipPath(clip);
+        let mesh = instruction.mesh;
+        if (mesh == null) {
+            mesh = clip != null ? fillMesh(instruction) : strokeMesh(instruction);
+            instruction.mesh = mesh;
+        }
+        renderer.drawImageMesh(
+            image, ImageSampler(ImageWrap.repeat, ImageWrap.repeat, texture.source.filter),
+            mesh.vertices, mesh.uvs, mesh.triangles, blend, 1);
+    }
+    renderer.restore();
+}
+
+// Pixi's GraphicsContext: drawing kept apart from the Graphics that show it.
+export class GraphicsContext extends Graphics {}
 
 function appendPath(target: GraphicsPath, source: GraphicsPath): void {
     for (let i = 0; i < source.verbs.length; i++) target.verbs.push(source.verbs[i]);

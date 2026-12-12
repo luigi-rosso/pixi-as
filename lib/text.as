@@ -4,6 +4,8 @@ import { Mat2D } from "rive/mat2d";
 import { Font, Text as RiveText, TextAlign, TextRunStyle, TextSizing, TextWrap } from "rive/text";
 import { toRiveColor } from "./color";
 import { Container, ContainerOptions } from "./container";
+import { Dict } from "./dict";
+import { FillGradient } from "./gradient";
 import { StrokeStyle } from "./graphics";
 import { Bounds, Matrix, Point } from "./math";
 import { Runtime } from "./runtime";
@@ -16,12 +18,29 @@ export class DropShadow {
     distance: f64 = 5;
 }
 
+// What a tag changes for the text inside it. Unset fields keep the style around them.
+export class TagStyle {
+    fontFamily: string = "";
+    fontSize: f64 = NaN;
+    fontWeight: string = "";
+    fill: f64 = NaN;
+    letterSpacing: f64 = NaN;
+    // Drawn upright: the fallback font has no italic cut for part of a line.
+    fontStyle: string = "";
+}
+
+export class TextureStyleOptions {
+    scaleMode: string = "linear";
+}
+
 export class TextStyle {
     fontFamily: string = "Arial";
     fontSize: f64 = 26;
     fontStyle: string = "normal";
     fontWeight: string = "normal";
     fill: f64 = 0x000000;
+    // Takes the place of `fill` when set.
+    fillGradient: FillGradient? = null;
     align: string = "left";
     stroke: StrokeStyle? = null;
     dropShadow: DropShadow? = null;
@@ -32,6 +51,7 @@ export class TextStyle {
     letterSpacing: f64 = 0;
     padding: f64 = 0;
     trim: bool = false;
+    tagStyles: Dict<TagStyle>? = null;
 
     clone(): TextStyle {
         return {
@@ -40,6 +60,7 @@ export class TextStyle {
             fontStyle: this.fontStyle,
             fontWeight: this.fontWeight,
             fill: this.fill,
+            fillGradient: this.fillGradient,
             align: this.align,
             stroke: this.stroke,
             dropShadow: this.dropShadow,
@@ -50,7 +71,32 @@ export class TextStyle {
             letterSpacing: this.letterSpacing,
             padding: this.padding,
             trim: this.trim,
+            tagStyles: this.tagStyles,
         };
+    }
+
+    // { ...base, ...over }: what `over` sets away from the defaults wins.
+    static merge(base: TextStyle, over: TextStyle?): TextStyle {
+        if (over == null) return base;
+        let unset = new TextStyle();
+        if (over.fontFamily != unset.fontFamily) base.fontFamily = over.fontFamily;
+        if (over.fontSize != unset.fontSize) base.fontSize = over.fontSize;
+        if (over.fontStyle != unset.fontStyle) base.fontStyle = over.fontStyle;
+        if (over.fontWeight != unset.fontWeight) base.fontWeight = over.fontWeight;
+        if (over.fill != unset.fill) base.fill = over.fill;
+        if (over.fillGradient != null) base.fillGradient = over.fillGradient;
+        if (over.align != unset.align) base.align = over.align;
+        if (over.stroke != null) base.stroke = over.stroke;
+        if (over.dropShadow != null) base.dropShadow = over.dropShadow;
+        if (over.wordWrap) base.wordWrap = true;
+        if (over.wordWrapWidth != unset.wordWrapWidth) base.wordWrapWidth = over.wordWrapWidth;
+        if (over.breakWords) base.breakWords = true;
+        if (over.lineHeight != unset.lineHeight) base.lineHeight = over.lineHeight;
+        if (over.letterSpacing != unset.letterSpacing) base.letterSpacing = over.letterSpacing;
+        if (over.padding != unset.padding) base.padding = over.padding;
+        if (over.trim) base.trim = true;
+        if (over.tagStyles != null) base.tagStyles = over.tagStyles;
+        return base;
     }
 }
 
@@ -60,6 +106,68 @@ export class TextOptions extends ContainerOptions {
     anchor: Point? = null;
     resolution: f64 = 1;
     roundPixels: bool = false;
+    textureStyle: TextureStyleOptions? = null;
+}
+
+class StyledRun {
+    text: string = "";
+    family: string = "";
+    weight: string = "";
+    size: f64 = 0;
+    fill: f64 = 0;
+    letterSpacing: f64 = 0;
+}
+
+function runOf(style: TextStyle, tags: Array<TagStyle>): StyledRun {
+    let run: StyledRun = {
+        family: style.fontFamily,
+        weight: style.fontWeight,
+        size: style.fontSize,
+        fill: style.fill,
+        letterSpacing: style.letterSpacing,
+    };
+    for (let i = 0; i < tags.length; i++) {
+        let tag = tags[i];
+        if (tag.fontFamily != "") run.family = tag.fontFamily;
+        if (tag.fontWeight != "") run.weight = tag.fontWeight;
+        if (!isNaN(tag.fontSize)) run.size = tag.fontSize;
+        if (!isNaN(tag.fill)) run.fill = tag.fill;
+        if (!isNaN(tag.letterSpacing)) run.letterSpacing = tag.letterSpacing;
+    }
+    return run;
+}
+
+// Splits text at the tags the style names; any other `<...>` stays as written.
+function styledRuns(text: string, style: TextStyle): Array<StyledRun> {
+    let runs: Array<StyledRun> = [];
+    let styles = style.tagStyles;
+    let open: Array<TagStyle> = [];
+    let names: Array<string> = [];
+    let current = runOf(style, open);
+    let at = 0;
+    while (styles != null && at < text.length) {
+        let start = text.indexOf("<", at);
+        let end = start < 0 ? -1 : text.indexOf(">", start);
+        if (end < 0) break;
+        let closing = text.charAt(start + 1) == "/";
+        let name = text.substring(start + (closing ? 2 : 1), end);
+        let known = closing ? names.length > 0 && names[names.length - 1] == name : styles.has(name);
+        current.text += text.substring(at, known ? start : end + 1);
+        at = end + 1;
+        if (!known) continue;
+        if (current.text != "") runs.push(current);
+        if (closing) {
+            open.pop();
+            names.pop();
+        } else {
+            open.push(styles[name]);
+            names.push(name);
+        }
+        current = runOf(style, open);
+    }
+    current.text += text.substring(at);
+    if (current.text != "" || runs.length == 0) runs.push(current);
+    return runs;
 }
 
 // The font file every family falls back to when the project has no asset
@@ -77,6 +185,12 @@ function weightOf(name: string): f32 {
 
 export class Fonts {
     private static cache: Map<string, Font> = new Map<string, Font>();
+    private static aliases: Map<string, string> = new Map<string, string>();
+
+    // Lets `name` stand for a family, as an installed bitmap font does.
+    static alias(name: string, family: string): void {
+        Fonts.aliases.set(name, family);
+    }
 
     private static find(name: string): Font? {
         let context = Runtime.context;
@@ -89,7 +203,8 @@ export class Fonts {
 
     // The font asset named after the family, as written or lowercased with
     // spaces removed, at the nearest weight the font has.
-    static get(family: string, weight: string): Font? {
+    static get(name: string, weight: string): Font? {
+        let family = Fonts.aliases.has(name) ? Fonts.aliases.get(name) : name;
         let key = family + "|" + weight;
         if (Fonts.cache.has(key)) return Fonts.cache.get(key);
         let base = Fonts.find(family);
@@ -128,12 +243,15 @@ export class Text extends Container {
     private textValue: string = "";
     private styleValue: TextStyle = new TextStyle();
     private shaped: RiveText? = null;
-    // The style values the shaped text was built from.
     private shapedKey: string = "";
+    // One paint per run when tags colour the text, else none.
+    private runPaints: Array<Paint> = [];
     private fillPaint: Paint = new Paint();
     private strokePaint: Paint = new Paint();
     private shadowPaint: Paint = new Paint();
-    private measured: Bounds = new Bounds();
+    measured: Bounds = new Bounds();
+    private paintedGradient: FillGradient? = null;
+    private paintedKey: string = "";
 
     constructor(options: TextOptions? = null) {
         super();
@@ -159,21 +277,15 @@ export class Text extends Container {
             + "|" + s.lineHeight.toString() + "|" + s.letterSpacing.toString();
     }
 
-    // Shapes the text again when what it says or how it is set changed.
-    private layout(): RiveText? {
+    layout(): RiveText? {
         let key = this.key();
         let existing = this.shaped;
         if (existing != null && key == this.shapedKey) return existing;
         let s = this.styleValue;
-        let font = Fonts.get(s.fontFamily, s.fontWeight);
-        if (font == null) return null;
+        let runs = styledRuns(this.textValue, s);
         // A text drawn this frame cannot be edited before the next one, so
         // a change builds a new one.
         let text = new RiveText();
-        let run = new TextRunStyle(font);
-        run.size = <f32>s.fontSize;
-        if (s.lineHeight > 0) run.lineHeight = <f32>s.lineHeight;
-        run.letterSpacing = <f32>s.letterSpacing;
         text.align = s.align == "center" ? TextAlign.center : s.align == "right" ? TextAlign.right : TextAlign.left;
         if (s.wordWrap) {
             text.sizing = TextSizing.autoHeight;
@@ -183,7 +295,23 @@ export class Text extends Container {
             text.sizing = TextSizing.autoWidth;
             text.wrap = TextWrap.noWrap;
         }
-        text.append(this.textValue, run);
+        let paints: Array<Paint> = [];
+        for (let i = 0; i < runs.length; i++) {
+            let font = Fonts.get(runs[i].family, runs[i].weight);
+            if (font == null) return null;
+            let run = new TextRunStyle(font);
+            run.size = <f32>runs[i].size;
+            if (s.lineHeight > 0) run.lineHeight = <f32>s.lineHeight;
+            run.letterSpacing = <f32>runs[i].letterSpacing;
+            if (s.tagStyles != null) {
+                let paint = new Paint();
+                paint.color = toRiveColor(runs[i].fill, 1);
+                run.paint = paint;
+                paints.push(paint);
+            }
+            text.append(runs[i].text, run);
+        }
+        this.runPaints = paints;
         this.shaped = text;
         this.shapedKey = key;
         let b = text.bounds();
@@ -283,12 +411,21 @@ export class Text extends Container {
         let fill = this.fillPaint;
         fill.style = PaintStyle.fill;
         fill.color = toRiveColor(s.fill, 1);
+        let gradient = s.fillGradient;
+        if (gradient != this.paintedGradient || this.shapedKey != this.paintedKey) {
+            this.paintedGradient = gradient;
+            this.paintedKey = this.shapedKey;
+            fill.gradient = gradient != null ? gradient.build(this.measured) : null;
+        }
         fill.blendMode = blend;
-        this.drawText(renderer, text, fill, italic);
+        let tagged = this.runPaints.length > 0;
+        for (let i = 0; i < this.runPaints.length; i++) this.runPaints[i].blendMode = blend;
+        this.drawText(renderer, text, tagged ? null : fill, italic);
         renderer.restore();
     }
 
-    private drawText(renderer: Renderer, text: RiveText, paint: Paint, italic: bool): void {
+    // A null paint draws each run in its own.
+    private drawText(renderer: Renderer, text: RiveText, paint: Paint?, italic: bool): void {
         if (!italic) {
             text.draw(renderer, paint);
             return;
@@ -310,3 +447,126 @@ export class Text extends Container {
 // Bitmap and HTML text draw as plain text here.
 export class BitmapText extends Text {}
 export class HTMLText extends Text {}
+
+export class BitmapFontInstallOptions {
+    name: string = "";
+    style: TextStyle? = null;
+    // Ranges of characters to bake, which outlines do not need.
+    chars: Array<Array<string>> = [];
+    resolution: f64 = 1;
+    padding: f64 = 4;
+    textureStyle: TextureStyleOptions? = null;
+}
+
+export class BitmapFont {
+    // Text is drawn from outlines here, so installing a font only names its family.
+    static install(options: BitmapFontInstallOptions): void {
+        let style = options.style;
+        Fonts.alias(options.name, style != null ? style.fontFamily : options.name);
+    }
+
+    static uninstall(name: string): void {}
+}
+
+export class SplitTextOptions extends TextOptions {
+    // Where each piece turns and scales about, from 0 to 1 of its size.
+    lineAnchor: f64 = 0;
+    wordAnchor: f64 = 0;
+    charAnchor: f64 = 0;
+    autoSplit: bool = true;
+}
+
+function anchorPiece(piece: Container, anchor: f64): void {
+    if (anchor == 0) return;
+    let w = piece.width * anchor;
+    let h = piece.height * anchor;
+    piece.pivot.set(w, h);
+    piece.position.set(piece.x + w, piece.y + h);
+}
+
+export class SplitText extends Container {
+    chars: Array<Text> = [];
+    words: Array<Container> = [];
+    lines: Array<Container> = [];
+    lineAnchor: f64 = 0;
+    wordAnchor: f64 = 0;
+    charAnchor: f64 = 0;
+
+    private source: Text = new Text();
+
+    constructor(options: SplitTextOptions? = null) {
+        super();
+        if (options != null) {
+            this.source.text = options.text;
+            let style = options.style;
+            if (style != null) this.source.style = style;
+            this.lineAnchor = options.lineAnchor;
+            this.wordAnchor = options.wordAnchor;
+            this.charAnchor = options.charAnchor;
+            this.applyOptions(options);
+        }
+        this.split();
+    }
+
+    get text(): string { return this.source.text; }
+    set text(value: string) {
+        this.source.text = value;
+        this.split();
+    }
+
+    get style(): TextStyle { return this.source.style; }
+    set style(value: TextStyle) {
+        this.source.style = value;
+        this.split();
+    }
+
+    split(): void {
+        this.removeChildren();
+        this.chars = [];
+        this.words = [];
+        this.lines = [];
+        let shaped = this.source.layout();
+        if (shaped == null) return;
+        let origin = this.source.measured;
+        let content = this.source.text;
+        for (let l = 0; l < shaped.lineCount; l++) {
+            let line = shaped.line(l);
+            let glyphs = line.glyphs();
+            let lineBox = new Container();
+            lineBox.y = <f64>line.top - origin.y;
+            let word: Container? = null;
+            for (let g = 0; g < glyphs.length; g++) {
+                let start = glyphs[g].textIndex;
+                let end = g + 1 < glyphs.length ? glyphs[g + 1].textIndex : line.lastIndex + 1;
+                let piece = content.substring(start, end > start ? end : start + 1);
+                if (piece.trim() == "") {
+                    word = null;
+                    continue;
+                }
+                let x = <f64>glyphs[g].x - origin.x;
+                if (word == null) {
+                    word = new Container();
+                    word.x = x;
+                    lineBox.addChild(word);
+                    this.words.push(word);
+                }
+                let char = new Text({ text: piece, style: this.source.style });
+                char.x = x - word.x;
+                word.addChild(char);
+                this.chars.push(char);
+            }
+            this.addChild(lineBox);
+            this.lines.push(lineBox);
+        }
+        for (let i = 0; i < this.chars.length; i++) {
+            let char = this.chars[i];
+            let anchor = this.charAnchor;
+            char.anchor.set(anchor);
+            char.position.set(char.x + char.width * anchor, char.y + char.height * anchor);
+        }
+        for (let i = 0; i < this.words.length; i++) anchorPiece(this.words[i], this.wordAnchor);
+        for (let i = 0; i < this.lines.length; i++) anchorPiece(this.lines[i], this.lineAnchor);
+    }
+}
+
+export class SplitBitmapText extends SplitText {}

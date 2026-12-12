@@ -1,4 +1,5 @@
 import { Mat2D } from "rive/mat2d";
+import { Tweenable } from "./tweenable";
 
 export const DEG_TO_RAD: f64 = Math.PI / 180;
 export const RAD_TO_DEG: f64 = 180 / Math.PI;
@@ -7,13 +8,23 @@ export interface HitArea {
     contains(x: f64, y: f64): bool;
 }
 
-export class Point {
+export class Point extends Tweenable {
     x: f64;
     y: f64;
 
     constructor(x: f64 = 0, y: f64 = 0) {
+        super();
         this.x = x;
         this.y = y;
+    }
+
+    override getTween(name: string): f64 {
+        return name == "x" ? this.x : name == "y" ? this.y : NaN;
+    }
+
+    override setTween(name: string, value: f64): void {
+        if (name == "x") this.x = value;
+        else if (name == "y") this.y = value;
     }
 
     set(x: f64 = 0, y: f64 = NaN): Point {
@@ -43,7 +54,6 @@ export class Point {
     }
 }
 
-// A point with both axes at one value, as Pixi reads a bare number.
 export function pointOf(value: f64): Point {
     return new Point(value, value);
 }
@@ -287,7 +297,6 @@ export class Matrix {
     }
 }
 
-// An axis aligned box grown point by point.
 export class Bounds {
     minX: f64 = Infinity;
     minY: f64 = Infinity;

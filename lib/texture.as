@@ -1,18 +1,36 @@
 import { Image, ImageFilter, ImageSampler, ImageWrap, TriangleBuffer, VertexBuffer } from "rive/image";
+import { BlendMode } from "rive/paint";
+import { Renderer } from "rive/renderer";
 import { Vector } from "rive/vector";
+import { GraphicsContext } from "./graphics";
+import { groupD8 } from "./group_d8";
 import { Point, Rectangle } from "./math";
 import { Runtime } from "./runtime";
 import { Spritesheet, SpritesheetData } from "./spritesheet";
+import { svgTexture } from "./svg";
 
 export class SCALE_MODES {
     static NEAREST: string = "nearest";
     static LINEAR: string = "linear";
 }
 
-export class TextureSource {
-    image: Image? = null;
+export class WRAP_MODES {
+    static CLAMP: string = "clamp-to-edge";
+    static REPEAT: string = "repeat";
+    static MIRRORED_REPEAT: string = "mirror-repeat";
+}
+
+export class TextureSourceOptions {
     scaleMode: string = "linear";
     addressMode: string = "clamp-to-edge";
+}
+
+export class TextureSource {
+    static defaultOptions: TextureSourceOptions = new TextureSourceOptions();
+
+    image: Image? = null;
+    scaleMode: string = TextureSource.defaultOptions.scaleMode;
+    addressMode: string = TextureSource.defaultOptions.addressMode;
     label: string = "";
     // Image pixels per unit, so a 2x image reads at half its pixel size.
     resolution: f64 = 1;
@@ -20,6 +38,10 @@ export class TextureSource {
     constructor(image: Image? = null) {
         this.image = image;
     }
+
+    // Pixi 7 name for addressMode.
+    get wrapMode(): string { return this.addressMode; }
+    set wrapMode(value: string) { this.addressMode = value; }
 
     // An image has no size until it decodes, which is after it is handed out.
     get loaded(): bool {
@@ -56,12 +78,18 @@ export class TextureBorders {
     bottom: f64 = 0;
 }
 
+// How many modulated opacities are in force. Rive applies one twice to an
+// image drawn whole, so those draws take the slower mesh instead.
+export class OpacityScope {
+    static depth: i32 = 0;
+}
+
 export class Texture {
     source: TextureSource;
     label: string = "";
     // Where the frame sits inside the untrimmed image, or null when untrimmed.
     trim: Rectangle?;
-    // 2 when the frame is stored a quarter turn clockwise, as packers rotate.
+    // How the frame is stored turned, as groupD8 numbers it; packers use 2.
     rotate: i32;
     defaultAnchor: Point? = null;
     defaultBorders: TextureBorders? = null;
@@ -92,13 +120,11 @@ export class Texture {
         this.rotate = rotate;
     }
 
-    // The part of the source this texture shows, in source pixels.
     get frame(): Rectangle {
         let f = this.subFrame;
         return f != null ? f : new Rectangle(0, 0, this.source.width, this.source.height);
     }
 
-    // The size the texture draws at.
     get orig(): Rectangle {
         return new Rectangle(0, 0, this.width, this.height);
     }
@@ -152,7 +178,6 @@ export class Texture {
         return Assets.get(source);
     }
 
-    // A quad over this texture's frame, built once.
     vertices(): VertexBuffer {
         let existing = this.meshVertices;
         if (existing != null) return existing;
@@ -178,15 +203,31 @@ export class Texture {
         let v0 = <f32>(f.y / this.source.height);
         let u1 = <f32>((f.x + f.width) / this.source.width);
         let v1 = <f32>((f.y + f.height) / this.source.height);
-        if (this.rotate == 2) {
-            u.add2(Vector.xy(u1, v0), Vector.xy(u1, v1));
-            u.add2(Vector.xy(u0, v1), Vector.xy(u0, v0));
+        if (this.rotate != 0) {
+            // Each corner is a quarter turn on from the one before.
+            let turn = groupD8.add(<f64>this.rotate, groupD8.NW);
+            for (let i = 0; i < 4; i++) {
+                u.add(Vector.xy(
+                    <f32>(<f64>(u0 + u1) / 2 + <f64>(u1 - u0) / 2 * groupD8.uX(turn)),
+                    <f32>(<f64>(v0 + v1) / 2 + <f64>(v1 - v0) / 2 * groupD8.uY(turn))));
+                turn = groupD8.add(turn, 2);
+            }
         } else {
             u.add2(Vector.xy(u0, v0), Vector.xy(u1, v0));
             u.add2(Vector.xy(u1, v1), Vector.xy(u0, v1));
         }
         if (this.source.loaded) this.meshUvs = u;
         return u;
+    }
+
+    drawFrame(renderer: Renderer, blend: BlendMode): void {
+        let image = this.source.image;
+        if (image == null) return;
+        if (this.isFullFrame && OpacityScope.depth == 0) {
+            renderer.drawImage(image, this.source.sampler, blend, 1);
+        } else {
+            renderer.drawImageMesh(image, this.source.sampler, this.vertices(), this.uvs(), this.triangles(), blend, 1);
+        }
     }
 
     triangles(): TriangleBuffer {
@@ -210,9 +251,18 @@ class PendingLoad {
     }
 }
 
+// How an asset loads; all of it is for SVG files.
+export class AssetData {
+    parseAsGraphicsContext: bool = false;
+    resolution: f64 = 1;
+    width: f64 = NaN;
+    height: f64 = NaN;
+}
+
 export class AssetEntry {
     alias: string = "";
     src: string = "";
+    data: AssetData? = null;
 }
 
 export class AssetBundle {
@@ -229,14 +279,16 @@ export class AssetsInitOptions {
     basePath: string = "";
 }
 
+const AUDIO_FILES: Array<string> = [".mp3", ".ogg", ".wav", ".m4a", ".flac"];
+
 export class Assets {
     private static pending: Array<PendingLoad> = [];
     private static cache: Map<string, Texture> = new Map<string, Texture>();
     private static sheets: Map<string, Spritesheet> = new Map<string, Spritesheet>();
+    private static contexts: Map<string, GraphicsContext> = new Map<string, GraphicsContext>();
     private static aliases: Map<string, string> = new Map<string, string>();
     private static bundles: Map<string, Array<AssetEntry>> = new Map<string, Array<AssetEntry>>();
 
-    // The source an alias was added for, or the source itself.
     private static resolve(source: string): string {
         return Assets.aliases.has(source) ? Assets.aliases.get(source) : source;
     }
@@ -273,19 +325,35 @@ export class Assets {
         for (let i = 0; i < assets.length; i++) Assets.add(assets[i]);
     }
 
-    // Makes a texture findable by name, as a loaded spritesheet's frames are.
     static register(name: string, texture: Texture): void {
         Assets.cache.set(name, texture);
     }
 
-    static get(source: string): Texture {
+    private static svgText(source: string): string {
+        let name = Assets.nameOf(source);
+        let context = Runtime.context;
+        let blob = context != null ? context.blob(name) : null;
+        if (blob == null) {
+            Runtime.log("pixi: no SVG asset named '" + name + "' for " + source);
+            return "";
+        }
+        return String.UTF8.decode(blob.toArrayBuffer());
+    }
+
+    static get(source: string, data: AssetData? = null): Texture {
         // A spritesheet frame is known by its whole name, extension included.
         if (Assets.cache.has(source)) return Assets.cache.get(source);
         let name = Assets.nameOf(source);
         if (Assets.cache.has(name)) return Assets.cache.get(name);
         let texture = Texture.EMPTY;
-        if (Assets.resolve(source).endsWith(".json")) {
+        let file = Assets.resolve(source);
+        // lib/sound.as plays an audio file by its name, so there is nothing to load.
+        if (AUDIO_FILES.some((extension) => file.endsWith(extension))) return texture;
+        if (file.endsWith(".json")) {
             texture = Assets.spritesheet(source).texture;
+        } else if (file.endsWith(".svg")) {
+            let options = data != null ? data : new AssetData();
+            texture = svgTexture(Assets.svgText(source), options.resolution, options.width, options.height);
         } else {
             let context = Runtime.context;
             let image = context != null ? context.image(name) : null;
@@ -301,8 +369,6 @@ export class Assets {
         return texture;
     }
 
-    // The spritesheet a JSON asset describes, with its frames registered by
-    // name; empty when there is no such asset.
     static spritesheet(source: string): Spritesheet {
         let name = Assets.nameOf(source);
         if (Assets.sheets.has(name)) return Assets.sheets.get(name);
@@ -323,15 +389,29 @@ export class Assets {
 
     // Resolves once the image has decoded, so its size reads right after. A
     // spritesheet JSON resolves with the texture of the sheet's image.
-    static load(source: string): Promise<Texture> {
-        let texture = Assets.get(source);
+    static load(source: string, data: AssetData? = null): Promise<Texture> {
+        let texture = Assets.get(source, data);
         if (texture.source.loaded) return Promise.resolve<Texture>(texture);
         let promise = new Promise<Texture>();
         Assets.pending.push(new PendingLoad(texture, promise));
         return promise;
     }
 
-    // Pixi's load of a spritesheet JSON, for when the sheet itself is wanted.
+    static loadAsset(asset: AssetEntry): Promise<Texture> {
+        if (asset.alias != "") Assets.add(asset);
+        return Assets.load(asset.src, asset.data);
+    }
+
+    static loadGraphicsContext(asset: AssetEntry): Promise<GraphicsContext> {
+        let name = Assets.nameOf(asset.src);
+        if (!Assets.contexts.has(name)) {
+            let context = new GraphicsContext();
+            context.svg(Assets.svgText(asset.src));
+            Assets.contexts.set(name, context);
+        }
+        return Promise.resolve<GraphicsContext>(Assets.contexts.get(name));
+    }
+
     static loadSpritesheet(source: string): Promise<Spritesheet> {
         return Assets.load(source).map<Spritesheet>((texture) => Assets.spritesheet(source));
     }
@@ -351,7 +431,6 @@ export class Assets {
         }
     }
 
-    // Pixi's array form of load; resolves once every texture has decoded.
     static loadAll(sources: Array<string>): Promise<Map<string, Texture>> {
         let loads: Array<Promise<Texture>> = [];
         for (let i = 0; i < sources.length; i++) {
@@ -366,7 +445,6 @@ export class Assets {
         });
     }
 
-    // Resolves with the bundle's textures by alias.
     static loadBundle(name: string): Promise<Map<string, Texture>> {
         let aliases: Array<string> = [];
         if (Assets.bundles.has(name)) {
@@ -389,7 +467,6 @@ export class Assets {
         }
     }
 
-    // Takes one bundle name or an array of them.
     static backgroundLoadBundle<T>(names: T): void {
         if (isString<T>()) {
             Assets.loadBundle(<string>names);

@@ -74,25 +74,27 @@ export class Sprite extends Container {
         return point.x >= x0 && point.x <= x0 + w && point.y >= y0 && point.y <= y0 + h;
     }
 
-    override addClipGeometry(clip: Path, matrix: Matrix): void {
-        // Alpha masking has no equivalent, so a sprite masks to its frame.
+    override addClipGeometry(clip: Path, matrix: Matrix, hole: bool = false): void {
+        // A sprite inside a mask clips to its frame; as the mask itself its
+        // texture masks, which the filter pass does.
         let w = this.localWidth;
         let h = this.localHeight;
         let x0 = -this.anchor.x * w;
         let y0 = -this.anchor.y * h;
+        let mirrored = matrix.a * matrix.d - matrix.b * matrix.c < 0;
+        // Swapping two opposite corners reverses the winding.
+        let swap = mirrored != hole;
         let p = new Point();
         clip.moveTo(vectorOf(matrix.apply(p.set(x0, y0))));
-        clip.lineTo(vectorOf(matrix.apply(p.set(x0 + w, y0))));
+        clip.lineTo(vectorOf(matrix.apply(swap ? p.set(x0, y0 + h) : p.set(x0 + w, y0))));
         clip.lineTo(vectorOf(matrix.apply(p.set(x0 + w, y0 + h))));
-        clip.lineTo(vectorOf(matrix.apply(p.set(x0, y0 + h))));
+        clip.lineTo(vectorOf(matrix.apply(swap ? p.set(x0 + w, y0) : p.set(x0, y0 + h))));
         clip.close();
-        super.addClipGeometry(clip, matrix);
+        super.addClipGeometry(clip, matrix, hole);
     }
 
     override renderSelf(renderer: Renderer, blend: BlendMode): void {
         let texture = this.texture;
-        let image = texture.source.image;
-        if (image == null) return;
         let ox = -this.anchor.x * texture.width;
         let oy = -this.anchor.y * texture.height;
         let offset = ox != 0 || oy != 0;
@@ -100,14 +102,7 @@ export class Sprite extends Container {
             renderer.save();
             renderer.transform(Mat2D.withTranslation(<f32>ox, <f32>oy));
         }
-        if (texture.isFullFrame) {
-            renderer.drawImage(image, texture.source.sampler, blend, 1);
-        } else {
-            renderer.drawImageMesh(
-                image, texture.source.sampler,
-                texture.vertices(), texture.uvs(), texture.triangles(),
-                blend, 1);
-        }
+        texture.drawFrame(renderer, blend);
         if (offset) renderer.restore();
     }
 }

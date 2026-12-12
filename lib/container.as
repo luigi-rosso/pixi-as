@@ -1,10 +1,13 @@
 import { Renderer } from "rive/renderer";
 import { BlendMode } from "rive/paint";
-import { FillRule, Path } from "rive/path";
+import { Path } from "rive/path";
 import { Vector } from "rive/vector";
 import { Mat2D } from "rive/mat2d";
-import { Bounds, DEG_TO_RAD, HitArea, Matrix, Point, RAD_TO_DEG } from "./math";
+import { Bounds, DEG_TO_RAD, HitArea, Matrix, Point, RAD_TO_DEG, Rectangle } from "./math";
 import { toRiveColor } from "./color";
+import { alphaMaskOf, drawFiltered, Filter, FilterEffect } from "./filters";
+import { OpacityScope } from "./texture";
+import { Tweenable } from "./tweenable";
 
 export class FederatedPointerEvent {
     type: string = "";
@@ -130,9 +133,10 @@ export class ContainerOptions {
 export class MaskOptions {
     mask: Container? = null;
     inverse: bool = false;
+    channel: string = "red";
 }
 
-export class Container {
+export class Container extends Tweenable {
     label: string = "";
     position: Point = new Point();
     scale: Point = new Point(1, 1);
@@ -158,15 +162,59 @@ export class Container {
     destroyed: bool = false;
     // How many containers use this one as their mask; a mask does not draw.
     maskUses: i32 = 0;
+    filterArea: Rectangle? = null;
+
+    filterEffect: FilterEffect? = null;
+    maskInverse: bool = false;
+    // Which channel of a sprite mask's texture masks: "red" or "alpha".
+    maskChannel: string = "red";
 
     private maskValue: Container? = null;
-    private maskInverse: bool = false;
     private zIndexValue: f64 = 0;
     private sortDirty: bool = false;
     private listeners: Map<string, Array<ListenerEntry>>? = null;
 
     constructor(options: ContainerOptions? = null) {
+        super();
         if (options != null) this.applyOptions(options);
+    }
+
+    override getTween(name: string): f64 {
+        if (name == "x") return this.position.x;
+        if (name == "y") return this.position.y;
+        if (name == "alpha") return this.alpha;
+        if (name == "rotation") return this.rotation;
+        if (name == "angle") return this.angle;
+        if (name == "scale" || name == "scaleX") return this.scale.x;
+        if (name == "scaleY") return this.scale.y;
+        if (name == "width") return this.width;
+        if (name == "height") return this.height;
+        if (name == "pivotX") return this.pivot.x;
+        if (name == "pivotY") return this.pivot.y;
+        if (name == "skewX") return this.skew.x;
+        if (name == "skewY") return this.skew.y;
+        if (name == "tint") return this.tint;
+        if (name == "zIndex") return this.zIndex;
+        return NaN;
+    }
+
+    override setTween(name: string, value: f64): void {
+        if (name == "x") this.position.x = value;
+        else if (name == "y") this.position.y = value;
+        else if (name == "alpha") this.alpha = value;
+        else if (name == "rotation") this.rotation = value;
+        else if (name == "angle") this.angle = value;
+        else if (name == "scale") this.scale.set(value);
+        else if (name == "scaleX") this.scale.x = value;
+        else if (name == "scaleY") this.scale.y = value;
+        else if (name == "width") this.width = value;
+        else if (name == "height") this.height = value;
+        else if (name == "pivotX") this.pivot.x = value;
+        else if (name == "pivotY") this.pivot.y = value;
+        else if (name == "skewX") this.skew.x = value;
+        else if (name == "skewY") this.skew.y = value;
+        else if (name == "tint") this.tint = value;
+        else if (name == "zIndex") this.zIndex = value;
     }
 
     protected applyOptions(o: ContainerOptions): void {
@@ -242,6 +290,21 @@ export class Container {
     setMask(options: MaskOptions): void {
         this.mask = options.mask;
         this.maskInverse = options.inverse;
+        this.maskChannel = options.channel;
+    }
+
+    get filters(): Array<Filter>? {
+        let effect = this.filterEffect;
+        return effect != null ? effect.filters : null;
+    }
+    set filters(value: Array<Filter>?) {
+        let effect = this.filterEffect;
+        if (value != null && value.length > 0) {
+            if (effect != null) effect.filters = value; else this.filterEffect = new FilterEffect(value);
+        } else if (effect != null) {
+            effect.destroy();
+            this.filterEffect = null;
+        }
     }
 
     // Drawing is not cached here; the call is kept so ports need no edit.
@@ -274,8 +337,6 @@ export class Container {
         this.height = isNaN(height) ? width : height;
     }
 
-    // Children
-
     addChild<T extends Container>(child: T): T {
         let c: Container = child;
         let old = c.parent;
@@ -283,17 +344,23 @@ export class Container {
         this.children.push(c);
         c.parent = this;
         if (this.sortableChildren) this.sortDirty = true;
+        this.childAdded(c);
         return child;
     }
 
-    addChildAt<T extends Container>(child: T, index: i32): T {
+    // For a container that lays its children out as they join.
+    protected childAdded(child: Container): void {}
+
+    // Indices are numbers, as a Pixi program computes them.
+    addChildAt<T extends Container>(child: T, index: f64): T {
         let c: Container = child;
         let old = c.parent;
         if (old != null) old.removeChild(c);
-        let at = index < 0 ? 0 : index > this.children.length ? this.children.length : index;
+        let at = index < 0 ? 0 : index > this.children.length ? this.children.length : <i32>index;
         insertAt(this.children, at, c);
         c.parent = this;
         if (this.sortableChildren) this.sortDirty = true;
+        this.childAdded(c);
         return child;
     }
 
@@ -307,16 +374,16 @@ export class Container {
         return child;
     }
 
-    removeChildAt(index: i32): Container {
-        let child = this.children[index];
-        this.children.splice(index, 1);
+    removeChildAt(index: f64): Container {
+        let child = this.children[<i32>index];
+        this.children.splice(<i32>index, 1);
         child.parent = null;
         return child;
     }
 
-    removeChildren(beginIndex: i32 = 0, endIndex: i32 = -1): Array<Container> {
-        let end = endIndex < 0 ? this.children.length : endIndex;
-        let removed = this.children.splice(beginIndex, end - beginIndex);
+    removeChildren(beginIndex: f64 = 0, endIndex: f64 = -1): Array<Container> {
+        let end = endIndex < 0 ? this.children.length : <i32>endIndex;
+        let removed = this.children.splice(<i32>beginIndex, end - <i32>beginIndex);
         for (let i = 0; i < removed.length; i++) {
             removed[i].parent = null;
         }
@@ -328,19 +395,19 @@ export class Container {
         if (p != null) p.removeChild(this);
     }
 
-    getChildAt(index: i32): Container {
-        return this.children[index];
+    getChildAt(index: f64): Container {
+        return this.children[<i32>index];
     }
 
     getChildIndex(child: Container): i32 {
         return this.children.indexOf(child);
     }
 
-    setChildIndex(child: Container, index: i32): void {
+    setChildIndex(child: Container, index: f64): void {
         let current = this.children.indexOf(child);
         if (current < 0) return;
         this.children.splice(current, 1);
-        insertAt(this.children, index, child);
+        insertAt(this.children, <i32>index, child);
     }
 
     swapChildren(a: Container, b: Container): void {
@@ -389,6 +456,7 @@ export class Container {
         }
         this.removeFromParent();
         this.mask = null;
+        this.filters = null;
         this.listeners = null;
         this.destroyed = true;
         let old = this.children;
@@ -398,8 +466,6 @@ export class Container {
             if (withChildren) old[i].destroy(true);
         }
     }
-
-    // Transforms
 
     get localTransform(): Matrix {
         let rotation = this.rotation;
@@ -449,8 +515,6 @@ export class Container {
         return result;
     }
 
-    // Bounds
-
     // Adds this object's own content, without children, in local space.
     addOwnBounds(bounds: Bounds, matrix: Matrix?): void {}
 
@@ -481,8 +545,6 @@ export class Container {
     containsPoint(point: Point): bool {
         return false;
     }
-
-    // Events
 
     on(event: string, fn: EventListener): Container {
         this.addListener(event, fn, false);
@@ -561,8 +623,6 @@ export class Container {
         return true;
     }
 
-    // Rendering
-
     // Draws this object's own content in local space.
     renderSelf(renderer: Renderer, blend: BlendMode): void {}
 
@@ -571,28 +631,38 @@ export class Container {
         let blend = blendModeOf(this.blendMode, inherited);
         renderer.save();
         let m = this.maskValue;
-        if (m != null) {
+        if (m != null && alphaMaskOf(m) == null) {
             // The mask sits in its own place in the tree, so bring its
             // geometry into the space this container's parent draws in.
             let relative = m.worldTransform;
             let p = this.parent;
             if (p != null) relative.prepend(p.worldTransform.invert());
             let clip = new Path();
-            m.addClipGeometry(clip, relative);
             if (this.maskInverse) {
-                // Even odd with a rectangle around everything keeps what is outside the mask.
+                // A rectangle around everything with the mask cut out of it.
                 let far: f32 = 1000000;
-                clip.fillRule = FillRule.evenOdd;
                 clip.moveTo(Vector.xy(-far, -far));
                 clip.lineTo(Vector.xy(far, -far));
                 clip.lineTo(Vector.xy(far, far));
                 clip.lineTo(Vector.xy(-far, far));
                 clip.close();
             }
+            m.addClipGeometry(clip, relative, this.maskInverse);
             renderer.clipPath(clip);
         }
+        if (!drawFiltered(this, renderer, blend)) this.renderContent(renderer, blend);
+        renderer.restore();
+    }
+
+    // Draws this object and its children where its parent draws, without
+    // its mask or filters.
+    renderContent(renderer: Renderer, blend: BlendMode): void {
         renderer.transform(this.localMat2D());
-        if (this.alpha < 1) renderer.modulateOpacity(this.alpha);
+        let faded = this.alpha < 1;
+        if (faded) {
+            renderer.modulateOpacity(this.alpha);
+            OpacityScope.depth++;
+        }
         if (this.tint != 0xffffff) renderer.modulateColor(toRiveColor(this.tint, 1));
         this.renderSelf(renderer, blend);
         if (this.sortableChildren && this.sortDirty) this.sortChildren();
@@ -602,16 +672,18 @@ export class Container {
         for (let i = 0; i < list.length; i++) {
             list[i].render(renderer, blend);
         }
-        renderer.restore();
+        if (faded) OpacityScope.depth--;
     }
 
     // Adds the geometry this object clips to when it is used as a mask.
-    addClipGeometry(clip: Path, matrix: Matrix): void {
+    // A path fills where it winds clockwise, so `hole` winds the geometry
+    // the other way to cut it out of what the clip already holds.
+    addClipGeometry(clip: Path, matrix: Matrix, hole: bool = false): void {
         for (let i = 0; i < this.children.length; i++) {
             let child = this.children[i];
             let childMatrix = child.localTransform;
             childMatrix.prepend(matrix);
-            child.addClipGeometry(clip, childMatrix);
+            child.addClipGeometry(clip, childMatrix, hole);
         }
     }
 

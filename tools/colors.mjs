@@ -43,7 +43,6 @@ function channel(text) {
   return Math.min(255, Math.max(0, Math.round(value)));
 }
 
-// Returns { rgb, alpha } for a CSS color string, or null when it is not one.
 export function cssColor(text) {
   const s = text.trim().toLowerCase();
   let m = s.match(/^(?:#|0x)([0-9a-f]{3,8})$/);

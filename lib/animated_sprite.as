@@ -2,7 +2,6 @@ import { Sprite, SpriteOptions } from "./sprite";
 import { Texture } from "./texture";
 import { Ticker, TickerCallback } from "./ticker";
 
-// A texture and the milliseconds it shows for.
 export class FrameObject {
     texture: Texture = Texture.EMPTY;
     time: f64 = 0;
@@ -13,7 +12,6 @@ export type AnimatedSpriteFrameCallback = (currentFrame: f64) => void;
 
 export class AnimatedSpriteOptions extends SpriteOptions {
     textures: Array<Texture>? = null;
-    // Pixi's textures given as frame objects, each with its own duration.
     frames: Array<FrameObject>? = null;
     animationSpeed: f64 = 1;
     autoPlay: bool = false;
@@ -61,7 +59,6 @@ export class AnimatedSprite extends Sprite {
         if (options.autoPlay) this.play();
     }
 
-    // Pixi's constructor from an array, of textures or of frame objects.
     static of<T>(frames: T, autoUpdate: bool = true): AnimatedSprite {
         let options = new AnimatedSpriteOptions();
         options.autoUpdate = autoUpdate;

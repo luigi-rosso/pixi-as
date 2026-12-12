@@ -38,7 +38,6 @@ export class NineSliceSprite extends SizedSprite {
         if (anchor != null && (options == null || options.anchor == null)) this.anchor.copyFrom(anchor);
     }
 
-    // The triangles of a 4 by 4 vertex grid, shared by every nine slice.
     private static triangles(): TriangleBuffer {
         let existing = NineSliceSprite.grid;
         if (existing != null) return existing;

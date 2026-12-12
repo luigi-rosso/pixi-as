@@ -69,7 +69,6 @@ class NamedColors {
     }
 }
 
-// A parsed color: rgb as 0xRRGGBB and alpha from 0 to 1.
 export class ParsedColor {
     rgb: f64 = 0xffffff;
     alpha: f64 = 1;
@@ -81,7 +80,21 @@ function parseChannel(text: string): f64 {
     return parseFloat(t);
 }
 
-// Parses '#rgb', '#rrggbb', '#rrggbbaa', '0xrrggbb', 'rgb()', 'rgba()' and common names.
+// Hue in degrees, saturation and lightness from 0 to 1, as 0xRRGGBB.
+export function hslToRgb(hue: f64, saturation: f64, lightness: f64): f64 {
+    let h = ((hue % 360) + 360) % 360 / 30;
+    let a = saturation * Math.min(lightness, 1 - lightness);
+    let rgb: f64 = 0;
+    let offsets: Array<f64> = [0, 8, 4];
+    for (let i = 0; i < 3; i++) {
+        let k = (offsets[i] + h) % 12;
+        let channel = lightness - a * Math.max(-1, Math.min(k - 3, Math.min(9 - k, 1)));
+        rgb = rgb * 256 + Math.round(Math.min(1, Math.max(0, channel)) * 255);
+    }
+    return rgb;
+}
+
+// Parses '#rgb', '#rrggbb', '#rrggbbaa', '0xrrggbb', 'rgb()', 'rgba()', 'hsl()', 'hsla()' and common names.
 export function parseColor(text: string): ParsedColor {
     let out = new ParsedColor();
     let s = text.trim().toLowerCase();
@@ -116,6 +129,19 @@ export function parseColor(text: string): ParsedColor {
         }
         return out;
     }
+    if (s.startsWith("hsl")) {
+        let open = s.indexOf("(");
+        let close = s.indexOf(")");
+        if (open >= 0 && close > open) {
+            let parts = s.substring(open + 1, close).split(",");
+            if (parts.length >= 3) {
+                out.rgb = hslToRgb(parseFloat(parts[0].trim()), parseFloat(parts[1].trim()) / 100,
+                    parseFloat(parts[2].trim()) / 100);
+                if (parts.length >= 4) out.alpha = parseFloat(parts[3].trim());
+            }
+        }
+        return out;
+    }
     let names = NamedColors.get();
     if (names.has(s)) {
         out.rgb = names.get(s);
@@ -124,10 +150,104 @@ export function parseColor(text: string): ParsedColor {
     return out;
 }
 
-// Any color input a Pixi call takes, as 0xRRGGBB.
 export function colorOf<T>(value: T): f64 {
     if (isString<T>()) {
         return parseColor(changetype<string>(value)).rgb;
     }
-    return <f64>value;
+    if (isFloat<T>() || isInteger<T>()) return <f64>value;
+    return changetype<Color>(value).toNumber();
+}
+
+function hexByte(value: f64): string {
+    let digits = "0123456789abcdef";
+    let v = <i32>Math.min(255, Math.max(0, Math.round(value)));
+    return digits.charAt(v >> 4) + digits.charAt(v & 15);
+}
+
+export class Color {
+    static shared: Color = new Color();
+
+    red: f64 = 1;
+    green: f64 = 1;
+    blue: f64 = 1;
+    alpha: f64 = 1;
+
+    setValue<T>(value: T): Color {
+        if (isString<T>()) {
+            let parsed = parseColor(changetype<string>(value));
+            this.alpha = parsed.alpha;
+            return this.setNumber(parsed.rgb);
+        }
+        if (isFloat<T>() || isInteger<T>()) {
+            this.alpha = 1;
+            return this.setNumber(<f64>value);
+        }
+        let other = changetype<Color>(value);
+        this.red = other.red;
+        this.green = other.green;
+        this.blue = other.blue;
+        this.alpha = other.alpha;
+        return this;
+    }
+
+    private setNumber(rgb: f64): Color {
+        let v = <u32>rgb;
+        this.red = <f64>((v >> 16) & 255) / 255;
+        this.green = <f64>((v >> 8) & 255) / 255;
+        this.blue = <f64>(v & 255) / 255;
+        return this;
+    }
+
+    static of<T>(value: T): Color {
+        return new Color().setValue<T>(value);
+    }
+
+    setAlpha(alpha: f64): Color {
+        this.alpha = alpha;
+        return this;
+    }
+
+    multiply<T>(value: T): Color {
+        let other = Color.of<T>(value);
+        this.red *= other.red;
+        this.green *= other.green;
+        this.blue *= other.blue;
+        this.alpha *= other.alpha;
+        return this;
+    }
+
+    premultiply(alpha: f64, applyToRGB: bool = true): Color {
+        if (applyToRGB) {
+            this.red *= alpha;
+            this.green *= alpha;
+            this.blue *= alpha;
+        }
+        this.alpha = alpha;
+        return this;
+    }
+
+    toNumber(): f64 {
+        return Math.round(this.red * 255) * 65536 + Math.round(this.green * 255) * 256 + Math.round(this.blue * 255);
+    }
+
+    toHex(): string {
+        return "#" + hexByte(this.red * 255) + hexByte(this.green * 255) + hexByte(this.blue * 255);
+    }
+
+    toHexa(): string {
+        return this.toHex() + hexByte(this.alpha * 255);
+    }
+
+    toArray(): Array<f64> {
+        return [this.red, this.green, this.blue, this.alpha];
+    }
+
+    toRgbArray(): Array<f64> {
+        return [this.red, this.green, this.blue];
+    }
+
+    toRgbaString(): string {
+        return "rgba(" + Math.round(this.red * 255).toString() + "," + Math.round(this.green * 255).toString() + ","
+            + Math.round(this.blue * 255).toString() + "," + this.alpha.toString() + ")";
+    }
 }

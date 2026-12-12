@@ -1,15 +1,18 @@
 import { Context, Layout } from "rive/host";
-import { PointerEvent } from "rive/events";
+import { KeyboardEvent, PointerEvent } from "rive/events";
 import { Renderer } from "rive/renderer";
 import { BlendMode, Paint, PaintStyle } from "rive/paint";
 import { Path } from "rive/path";
 import { Vector } from "rive/vector";
 import { toRiveColor } from "./color";
 import { Container, FederatedPointerEvent } from "./container";
-import { Canvas, dispatchDomPointer, document, Window, window } from "./dom";
+import { Dict } from "./dict";
+import { Canvas, dispatchDomKey, dispatchDomPointer, document, Window, window } from "./dom";
 import { Point, Rectangle } from "./math";
+import { Tweens } from "./gsap";
 import { RenderTexture } from "./render_texture";
 import { Runtime } from "./runtime";
+import { sound } from "./sound";
 import { Assets } from "./texture";
 import { Ticker } from "./ticker";
 import { Timers } from "./timers";
@@ -42,6 +45,7 @@ export class RenderOptions {
 
 export class GenerateTextureOptions {
     target: Container? = null;
+    frame: Rectangle? = null;
     resolution: f64 = 1;
     antialias: bool = false;
 }
@@ -50,16 +54,25 @@ export class RendererInfo {
     name: string = "rive";
     resolution: f64 = 1;
     screen: Rectangle;
+    events: EventSystem;
     background: f64 = 0;
+    canvas: Canvas;
 
-    constructor(screen: Rectangle) {
+    constructor(screen: Rectangle, events: EventSystem, canvas: Canvas) {
         this.screen = screen;
+        this.events = events;
+        this.canvas = canvas;
     }
 
     get width(): f64 { return this.screen.width; }
     get height(): f64 { return this.screen.height; }
 
-    // Draws a container into a render texture; the stage itself draws each frame.
+    // Rive sizes what is drawn, so this only changes what `screen` answers.
+    resize(width: f64, height: f64): void {
+        this.screen.width = width;
+        this.screen.height = height;
+    }
+
     render(options: RenderOptions): void {
         let container = options.container;
         let target = options.target;
@@ -69,7 +82,8 @@ export class RendererInfo {
 
     generateTexture(options: GenerateTextureOptions): RenderTexture {
         let container = options.target!;
-        let bounds = container.getLocalBounds();
+        let frame = options.frame;
+        let bounds = frame != null ? frame : container.getLocalBounds().rectangle;
         let texture = RenderTexture.create({ width: bounds.width, height: bounds.height });
         // The container's own placement is left out, as Pixi does.
         let holder = new Container();
@@ -91,9 +105,10 @@ function isInteractiveMode(mode: string): bool {
     return mode == "static" || mode == "dynamic";
 }
 
-// Pixi's event boundary: finds what a pointer is over and bubbles events.
 export class EventSystem {
     stage: Container;
+    // Kept for code that sets them; Rive draws no cursor.
+    cursorStyles: Dict<string> = new Dict<string>();
     private pressed: Map<i32, Container> = new Map<i32, Container>();
     private over: Container? = null;
     private last: Point = new Point();
@@ -160,7 +175,6 @@ export class EventSystem {
         return event;
     }
 
-    // Fires on the target, then on each ancestor up to the root.
     private bubble(type: string, x: f64, y: f64, id: i32, target: Container): void {
         let event = this.makeEvent(type, x, y, id, target);
         let current: Container? = target;
@@ -300,8 +314,8 @@ export class Application {
     static all: Array<Application> = [];
 
     constructor() {
-        this.renderer = new RendererInfo(this.screen);
         this.events = new EventSystem(this.stage);
+        this.renderer = new RendererInfo(this.screen, this.events, this.canvas);
         this.stage.label = "stage";
         this.backgroundPaint.style = PaintStyle.fill;
         Application.all.push(this);
@@ -407,6 +421,8 @@ export abstract class PixiMain extends Layout {
         this.begin();
         Assets.poll();
         Timers.update(seconds);
+        Tweens.update(seconds);
+        sound.context.update();
         let apps = Application.all.slice(0);
         // Animated sprites run on the shared ticker whether or not an app uses it.
         let shared = Ticker.shared;
@@ -430,6 +446,10 @@ export abstract class PixiMain extends Layout {
         for (let i = 0; i < Application.all.length; i++) {
             dispatchDomPointer(Application.all[i].canvas, kind, event.position.x, event.position.y);
         }
+    }
+
+    override keyboardEvent(event: KeyboardEvent): bool {
+        return dispatchDomKey(<i32>event.key, event.phase, event.shift, event.control, event.alt, event.meta);
     }
 
     override pointerDown(event: PointerEvent): void {

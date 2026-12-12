@@ -2,6 +2,7 @@ import { Canvas } from "rive/canvas";
 import { BlendMode } from "rive/paint";
 import { toRiveColor } from "./color";
 import { Container } from "./container";
+import { RenderSpace } from "./filters";
 import { Runtime } from "./runtime";
 import { Texture, TextureSource } from "./texture";
 
@@ -13,7 +14,6 @@ export class RenderTextureOptions {
     scaleMode: string = "linear";
 }
 
-// A texture a container can be drawn into.
 export class RenderTexture extends Texture {
     canvas: Canvas;
     // Rive clears a canvas each frame, so drawing over what is there goes
@@ -36,7 +36,6 @@ export class RenderTexture extends Texture {
         this.back = null;
     }
 
-    // Draws the container, over what is already there unless told to clear.
     draw(container: Container, clear: bool = true, clearColor: f64 = 0, clearAlpha: f64 = 0): void {
         let target = this.canvas;
         if (!clear) {
@@ -51,7 +50,10 @@ export class RenderTexture extends Texture {
             return;
         }
         if (!clear) renderer.drawImage(this.canvas.image, this.source.sampler, BlendMode.srcOver, 1);
+        let outer = RenderSpace.current;
+        RenderSpace.current = RenderSpace.of(container, <f64>target.width, <f64>target.height);
         container.render(renderer, BlendMode.srcOver);
+        RenderSpace.current = outer;
         target.endFrame();
         this.canvas = target;
         this.source.image = target.image;

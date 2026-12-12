@@ -1,6 +1,5 @@
 import { Context } from "rive/host";
 
-// What the host script shares with every Pixi object.
 export class Runtime {
     static context: Context? = null;
     static width: f64 = 800;
@@ -12,7 +11,6 @@ export class Runtime {
         if (c != null) c.log(message);
     }
 
-    // Says once that a Pixi feature has no equivalent here yet.
     static unsupported(feature: string): void {
         if (Runtime.warned.has(feature)) return;
         Runtime.warned.set(feature, true);

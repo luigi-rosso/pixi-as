@@ -16,13 +16,17 @@ Upstream: [pixijs/pixijs](https://github.com/pixijs/pixijs) v8.23. PixiJS is MIT
 Early. The measure is PixiJS's own example set: every official example is ported by the tool and compiled with no
 hand edits, and the ones that compile are rendered and compared with PixiJS's reference previews.
 
-- Of PixiJS's 87 official examples, 42 port, compile and run, 41 of them with nothing to finish by hand. Most of
-  the rest wait on filters, meshes, SVG, the DOM or another npm package (GSAP, three.js). One, a 100,000 sprite
-  stress test, compiles but exceeds Rive's time limit for a script call.
-- A small multi file game (`samples/runner`: a class extending `Sprite`, modules, an enum, an interface) ports,
-  builds and runs with no hand edits.
+- Of PixiJS's 87 official examples, 76 port, compile and run with nothing to finish by hand. The other 11 need the
+  DOM (HTML forms, `DOMContainer`, page screenshots), another renderer or package (three.js, GIF, Google web
+  fonts, GSAP's `InertiaPlugin`), or lean on JavaScript's dynamic typing.
+- A small multi file game (`samples/runner`: a class extending `Sprite`, modules, an enum, an interface, a GSAP
+  tween and keyboard input) ports, builds and runs with no hand edits.
+- PixiJS's open game [Bubbo Bubbo](https://github.com/pixijs/open-games/tree/main/bubbo-bubbo) (55 files, 8,100
+  lines, with GSAP, `@pixi/ui`, `@pixi/sound`, `pixi-filters`, `typed-signals` and AssetPack) ports and plays from
+  the title screen to the results screen. The tool ports 48 of its files; 7 are rewritten by hand and 35 small edits
+  finish the rest. [A real game](#a-real-game-bubbo-bubbo) says what those were.
 
-What is missing is listed under [Coverage](#coverage). The largest gaps are filters, meshes, keyboard input and SVG.
+What is missing is listed under [Coverage](#coverage).
 
 ## Quick start
 
@@ -43,11 +47,12 @@ rive out/runner
 ```
 
 That ports every `.ts` and `.js` file under the source folder, copies the library and its fallback font beside
-them, copies the assets, and writes a `rive.yaml` whose `main` is the entry file. The tool prints what it could not
-port mechanically, one line each:
+them, copies the assets, and writes a `rive.yaml` whose `main` is the entry file. An AssetPack `raw-assets` folder
+works as the assets: its `{tags}` come off the names, and its `{m}` folders become the bundles of a `manifest.as`
+to pass to `Assets.init`. The tool prints what it could not port mechanically, one line each:
 
 ```
-main.ts:41:9  needs work  'gsap' has no AnimaScript port; replace what it does
+main.ts:41:9  needs work  'three' has no AnimaScript port; replace what it does
 main.ts:58:3  check       the alpha of 'rgba(0,0,0,0.5)' was dropped; pass it as alpha
 ```
 
@@ -128,29 +133,65 @@ declares and exports things stays a module.
   parameters, numbers in strings and templates.
 - Older PixiJS call forms to the v8 options form the library takes: `new Sprite(texture)`,
   `new Text(string, style)`, `new FillGradient(x0, y0, x1, y1)`, `renderer.render(container, { renderTexture })`.
+- Objects used as dictionaries, `for...in`, `delete` and `Object.keys` to `Dict<T>`.
+- Destructured parameters, `Object.assign` onto a library object, and spread of an object whose fields are known.
+- GSAP calls: the `pixi: {}` block, relative values, stagger objects, numeric timeline positions.
+- `pixi-filters`, `gsap`, `@pixi/ui`, `@pixi/sound` and `typed-signals` imports to the library's own.
+- Types across files: one TypeScript program for the whole project, so a type another file declares is imported
+  where the port needs to write it.
+- Optional and nullable numbers to `f64` with `NaN` for missing, and the tests on them (`x ?? 1`, `x === undefined`,
+  `if (x)`, `x || 1`) to `orElse`, `isNaN` and `either`.
+- A class passed around as a value (`pool.get(Bubble)`, `systems.add(LevelSystem)`) to a `Class<T>` value declared
+  beside the class, and `new Ctor()` on such a value to `Ctor.create()`.
+- An interface with optional members that classes implement to a base class they extend.
+- An object of functions (`export const audio = { play() {} }`) to a class and one instance of it.
+- `{ ...defaults, ...options }` to a field by field merge, for the project's own shapes and the library's options.
+- Reads JavaScript answers `undefined` for and AnimaScript traps on: a `Map.get` of a missing key, a list index past
+  the end, and a list grown through `length`.
+- `a && b()` as a statement, `Map` and `Set` `forEach`, `array.push(...list)`, `[...a, ...b]`, `Array.from`,
+  `this.method.bind(this)`, rest parameters, overload signatures, `await` of a tween.
 
-It reports and leaves for you: imports of other npm packages, spread, `try`/`catch`, union types, `any` it cannot
-resolve, DOM calls beyond the few the library stands in for, and library members that do not exist yet.
+It reports and leaves for you: imports of other npm packages and JSON files, `try`/`catch`, union types with no
+shared base class, `any` it cannot resolve, statics read through a class value, DOM calls beyond the few the
+library stands in for, and library members that do not exist yet.
 
 ## Coverage
 
 | Area | State |
 | --- | --- |
 | `Application`, `Ticker`, `Container` transforms, pivot, origin, skew, alpha, tint, blend modes, z order | yes |
-| `Sprite`, `Texture`, `Assets.load` for images | yes |
-| `Graphics`: paths, shapes, fills, strokes, holes, hit testing | yes |
-| `FillGradient`, linear and radial, on fills and strokes | yes; radial gradients have no inner radius |
-| `Text`, `TextStyle`: fill, stroke, drop shadow, word wrap, alignment | yes, with fonts from the project |
+| `Sprite`, `Texture` with frames, trims and any `groupD8` rotation, `Assets.load` for images | yes |
+| `Graphics`: paths, shapes, fills, strokes, holes, hit testing, `GraphicsContext` and its transforms, `texture()` | yes |
+| Texture fills and strokes on `Graphics` | yes; a textured stroke has butt caps and miter or bevel joins |
+| `FillGradient`, linear and radial, on fills, strokes and text | yes |
+| SVG: `Graphics.svg()`, `Assets.load` of an `.svg` as a texture or as a `GraphicsContext` | paths, shapes, fills and strokes; no gradients, patterns, `<use>` or text |
+| `Text`, `TextStyle`: fill, stroke, drop shadow, word wrap, alignment, tagged text, `SplitText` | yes, with fonts from the project |
+| `BitmapText`, `BitmapFont.install`, `SplitBitmapText`, `HTMLText` | drawn as `Text` |
 | Pointer events with PixiJS's hit testing and bubbling, `hitArea`, `eventMode`, `cursor` | yes; the cursor does not change |
-| Masks | a `Graphics` mask clips to its shape, inverse masks included; a `Sprite` mask clips to its rectangle |
+| Keyboard: `keydown` and `keyup` on `window` or `document`, with `key`, `code`, `keyCode` and the modifiers | yes |
+| Masks | a `Graphics` mask clips to its shape, inverse masks included; a `Sprite` mask masks by its texture's alpha or red channel |
+| Filters: `BlurFilter`, `ColorMatrixFilter`, `DisplacementFilter`, `AlphaFilter`, `NoiseFilter`, `DropShadowFilter`, `ShockwaveFilter` | yes, at resolution 1; no custom `Filter` shaders |
+| Meshes: `Mesh`, `MeshGeometry`, `MeshSimple`, `MeshPlane`, `MeshRope`, `PerspectiveMesh` | yes, as triangle lists |
 | `RenderTexture`, `renderer.render`, `renderer.generateTexture` | yes |
 | `setTimeout`, `setInterval`, `requestAnimationFrame`, `window` size, `addEventListener` for pointer and resize | yes |
 | Spritesheets (TexturePacker JSON hash), `AnimatedSprite`, `Assets` bundles and manifests | yes; a sheet's `textures` and `animations` are Maps, read with `.get(name)` |
 | `TilingSprite` | yes, for whole image textures |
 | `NineSliceSprite` | yes |
-| `BitmapText`, `HTMLText` | drawn as `Text` |
-| Keyboard input | not yet |
-| Filters, meshes, `ParticleContainer` as its own class, SVG, video, tagged text, `cacheAsTexture` | not yet |
+| `Color` | yes |
+| GSAP: `gsap.to`, `from`, `fromTo`, `set`, timelines, eases, stagger, keyframes, `PixiPlugin` properties, `Physics2DPlugin` | yes, in `lib/gsap.as`; see below |
+| `@pixi/ui`: `Button`, `ButtonContainer`, `FancyButton`, `Switcher`, `CheckBox`, `List`, `RadioGroup`, `ProgressBar`, `Slider` | yes, in `lib/ui.as`; written from the package's documented behaviour, not checked against its source |
+| `@pixi/sound`: `sound.add`, `play`, `stop`, volume, mute, loop, `Sound.from` | yes, in `lib/sound.as`, for wav, mp3 and flac; `speed` is not supported |
+| `typed-signals`: `Signal` with `connect`, `emit`, `disconnect` | yes, as `Signal0` to `Signal3` by the count of arguments |
+| `ParticleContainer` as its own class, video, GIF, `DOMContainer`, `cacheAsTexture` | not yet; `cacheAsTexture` is accepted and does nothing |
+
+### GSAP
+
+Most Pixi games animate with GSAP, so the library carries a small one of its own and the tool ports calls to it.
+`gsap.to(sprite, { pixi: { scale: 2, tint: 0xff0000 }, duration: 1, ease: 'back.out' })` works as written; so do
+`gsap.timeline()` with position strings and labels, `stagger`, `repeat`, `yoyo`, `keyframes`, relative values
+(`'+=100'`), `gsap.utils` and `delayedCall`. Targets are library objects (`Container`, `Point`) or anything that
+extends `Tweenable`; the tool turns a tween of a plain object's own properties into `props: [tweenProp(...)]`.
+Not carried: `InertiaPlugin`, `ScrollTrigger`, `MotionPath`, CSS targets and custom eases.
 
 ## Differences to know about
 
@@ -166,6 +207,58 @@ resolve, DOM calls beyond the few the library stands in for, and library members
   nothing, and `window.innerWidth` is the artboard's width.
 - **Numbers print as JavaScript prints them** through `str(value)`, which the tool adds where a number meets a
   string.
+- **An object used as a dictionary is a `Dict<T>`.** `scores['bob'] = 3`, `'bob' in scores` and
+  `Object.keys(scores)` port to it. Reading a key that is not there answers zero or null rather than `undefined`.
+- **Missing is a value, not `undefined`.** A number that may be missing is `NaN`, missing text is the empty
+  string, and anything else is `null`. A list read past its end, a `Map` asked for a key it lacks and an optional
+  field all answer that way through the library's helpers (`numberAt`, `textAt`, `at`, `mapGet`, `orElse`).
+- **A class is not a value.** Where code passes a class, the port passes its `Class<T>`: `XClass.create()` makes
+  one and `XClass.name` names it. Statics are not reachable through it.
+- **Casts are checked.** `value as Bubble` traps when the value is not a `Bubble`, where TypeScript only trusts
+  it. Code that leans on an unchecked cast, a class that matches an interface by shape alone, or `any` needs a
+  real type.
+- **A `GraphicsContext` transform has Graphics' longer names.** `context.scale(2)` is `scaleTransform(2)`, and the
+  same for `translate` and `rotate`, because `Container` owns `scale` and `rotation`. The tool rewrites these.
+- **Filters and sprite masks draw on the GPU canvas.** They render at resolution 1 and are capped at 4096 pixels.
+- **A fill winds clockwise.** Rive fills where a path winds clockwise, so the library turns every contour that way
+  and holes the other. A shape that crosses itself fills only where it still winds clockwise.
+
+## A real game: Bubbo Bubbo
+
+`samples/bubbo` holds what it took to finish PixiJS's open game after the tool: the files written by hand
+(`hand/`) and the edits made to the tool's output (`edits.mjs`), applied by `finish.mjs`.
+
+```sh
+git clone --depth 1 https://github.com/pixijs/open-games vendor/open-games
+node tools/port.mjs vendor/open-games/bubbo-bubbo/src out/bubbo --assets=vendor/open-games/bubbo-bubbo/raw-assets
+node samples/bubbo/finish.mjs out/bubbo
+rive out/bubbo
+```
+
+Written by hand, because there is nothing to port them to or the code leans on `any`:
+
+- `storage.ts`: `localStorage` behind accessors typed by key. Here a class with two fields, kept for the session.
+- `assets.ts`: a URL resolver extension and a JSON manifest. Here it loads the bundles of the generated manifest.
+- `navigation.ts`: screens passed as constructors, with data of any type. Here screens extend one `AppScreen`
+  and their data one `ScreenData`.
+- `game/Pool.ts`: pools keyed by constructor, holding `any`. Here keyed by class name.
+- `game/Stats.ts`, `utils/i18n.ts`: objects indexed by `keyof typeof`. Here a `Dict`.
+- `utils/device.ts`: reads the user agent, which a Rive script cannot.
+
+Edited after the tool, 35 replacements over 14 files:
+
+- Calls to the storage accessors, now reads and writes of its fields.
+- Screen data: the three `prepare(data)` signatures and the two calls that pass a data literal.
+- A static read through a class value (`Class.SYSTEM_ID`), now the class's name.
+- A parameter that is a row number or the words `'top'` and `'bottom'`, split in two.
+- A list holding two unrelated classes, given a base class.
+- Two classes TypeScript accepts as a `System` and a screen by shape alone, now saying so.
+- A stand-in object cast to `Bubble` and never checked, now typed as what it is.
+- A call that hands the pool a class where it means an instance, which `any` hid.
+- The page visibility listeners, which have nothing to listen to.
+
+What is not checked: the game was played in the headless previewer by scripted clicks, so sound was not heard,
+and it was not compared side by side with the original running in a browser.
 
 ## Layout
 
@@ -173,7 +266,7 @@ resolve, DOM calls beyond the few the library stands in for, and library members
 lib/        the library; lib/pixi.as exports all of it
 tools/      port.mjs, the porting tool; examples.mjs, the scoreboard
 examples/   official PixiJS examples as the tool ported them, and their assets
-samples/    TypeScript sources to try the tool on
+samples/    TypeScript sources to try the tool on, and what finishes Bubbo Bubbo by hand
 fonts/      Arimo, the fallback font (SIL Open Font License)
 ```
 

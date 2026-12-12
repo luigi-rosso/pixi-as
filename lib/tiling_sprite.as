@@ -31,7 +31,6 @@ export class TilingSprite extends SizedSprite {
         }
     }
 
-    // Takes a texture or the name of a loaded one.
     static from<T>(source: T, options: TilingSpriteOptions? = null): TilingSprite {
         let sprite = new TilingSprite(options);
         if (isString<T>()) {

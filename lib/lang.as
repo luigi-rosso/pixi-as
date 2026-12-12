@@ -1,0 +1,93 @@
+// What JavaScript code leans on and AnimaScript has no form for.
+
+// `value ?? fallback` for a number, where NaN stands for one that was never given.
+// `a || b` for numbers: the first unless JavaScript reads it as false.
+export function either(value: f64, fallback: f64): f64 {
+    return value != 0 && !isNaN(value) ? value : fallback;
+}
+
+export function eitherText(value: string, fallback: string): string {
+    return value != "" ? value : fallback;
+}
+
+// Sets a list's length as JavaScript does, with `fill` standing where the new items are undefined.
+export function resize<T>(items: Array<T>, length: f64, fill: T): void {
+    let wanted = <i32>length;
+    if (wanted < items.length) items.length = wanted;
+    while (items.length < wanted) items.push(fill);
+}
+
+export function orElse(value: f64, fallback: f64): f64 {
+    return isNaN(value) ? fallback : value;
+}
+
+export function find<T>(items: Array<T>, test: (item: T) => bool): T? {
+    for (const item of items) {
+        if (test(item)) return item;
+    }
+    return null;
+}
+
+// The item at an index, or null past either end as JavaScript answers undefined.
+export function at<T>(items: Array<T>, index: f64): T? {
+    let i = <i32>index;
+    return i >= 0 && i < items.length ? items[i] : null;
+}
+
+export function numberAt(items: Array<f64>, index: f64): f64 {
+    let i = <i32>index;
+    return i >= 0 && i < items.length ? items[i] : NaN;
+}
+
+export function textAt(items: Array<string>, index: f64): string {
+    let i = <i32>index;
+    return i >= 0 && i < items.length ? items[i] : "";
+}
+
+// A list without its gaps.
+export function compact<T>(items: Array<T?>): Array<T> {
+    let out: Array<T> = [];
+    for (let i = 0; i < items.length; i++) {
+        let item = items[i];
+        if (item != null) out.push(item);
+    }
+    return out;
+}
+
+// What a Map holds for a key, or null where JavaScript answers undefined.
+export function mapGet<K, V>(map: Map<K, V>, key: K): V? {
+    return map.has(key) ? map.get(key) : null;
+}
+
+export function mapNumber<K>(map: Map<K, f64>, key: K): f64 {
+    return map.has(key) ? map.get(key) : NaN;
+}
+
+export function mapOf<K, V>(other: Map<K, V>): Map<K, V> {
+    let out = new Map<K, V>();
+    for (const key of other.keys()) out.set(key, other.get(key)!);
+    return out;
+}
+
+export class ClassBase {
+    name: string;
+
+    constructor(name: string) {
+        this.name = name;
+    }
+}
+
+// A class passed around as a value: its name and a way to make one.
+export class Class<T> extends ClassBase {
+    create: () => T;
+
+    constructor(name: string, create: () => T) {
+        super(name);
+        this.create = create;
+    }
+}
+
+// What `object.constructor` answers in JavaScript.
+export interface Constructed {
+    classOf(): ClassBase;
+}

@@ -1,3 +1,4 @@
+import { gsap } from 'gsap';
 import { Application, Assets, Container, Graphics, Text } from 'pixi.js';
 import { Player } from './player';
 import { State } from './config';
@@ -28,6 +29,13 @@ let score = 0;
 const label = new Text({ text: 'Score: 0', style: { fill: 'white', fontSize: 24 } });
 label.position.set(20, 20);
 app.stage.addChild(label);
+gsap.from(label, { alpha: 0, y: -20, duration: 0.6, ease: 'back.out' });
+
+window.addEventListener('keydown', (event) => {
+  if (event.code === 'Space' && !event.repeat) {
+    for (const player of players) player.jump();
+  }
+});
 
 function updateScore(amount: number) {
   score += amount;

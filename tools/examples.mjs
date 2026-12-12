@@ -51,7 +51,7 @@ const copyAssets = (dir) => {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) copyAssets(full);
-    else if (/\.(png|jpe?g|json|ttf|otf)$/i.test(entry.name)) fs.copyFileSync(full, path.join(assetsOut, entry.name));
+    else if (/\.(png|jpe?g|json|svg|ttf|otf)$/i.test(entry.name)) fs.copyFileSync(full, path.join(assetsOut, entry.name));
   }
 };
 copyAssets(path.join(sourceDir, 'assets'));
@@ -79,6 +79,9 @@ for (const line of output.split('\n')) {
   if (m && byName.has(m[1])) byName.get(m[1]).compile.push({ line: +m[2], column: +m[3], message: m[4] });
 }
 const libErrors = output.split('\n').filter((l) => /error\s+lib\//.test(l));
+if (libErrors.length) {
+  for (const r of results) r.compile.push({ line: 0, column: 0, message: 'the library does not compile' });
+}
 
 function writeReport() {
   const ran = (r) => r.compile.length === 0 && !r.runtime;
