@@ -62,6 +62,7 @@ const LIBRARY_SHAPES = new Map([['texture,time', 'FrameObject']]);
 const GRAPHICS_V7 = new Map([['drawCircle', 'circle'], ['drawEllipse', 'ellipse'], ['drawPolygon', 'poly'], ['drawRect', 'rect'],
   ['drawRoundedRect', 'roundRect'], ['drawStar', 'star']]);
 const CONTEXT_TRANSFORMS = new Set(['scale', 'translate', 'rotate']);
+const MISSING_FLAG = 'a missing flag reads as false here, so this cannot tell missing from false; give the flag a default';
 const LISTEN_METHODS = new Set(['on', 'once', 'addListener', 'addEventListener']);
 // Calls that find a listener again by its identity.
 const UNLISTEN_METHODS = new Set(['off', 'removeListener', 'removeEventListener', 'remove']);
@@ -991,6 +992,8 @@ class Porter {
   }
 
   emit(node) {
+    const forwarded = this.emitForwarded(node);
+    if (forwarded) return forwarded;
     // JavaScript reads an optional number as false when it is missing, zero or NaN.
     if ((ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) && node.parent && this.isCondition(node)
       && !this.isDeclarationName(node) && this.isOptionalNumber(node)) {
@@ -1569,8 +1572,11 @@ class Porter {
     if (!ts.isIdentifier(node.name)) return this.emitChildren(node);
     const head = this.slice(node.getStart(this.sf), node.name.end);
     if (node.type) {
-      // A number left unset reads as NaN, which is how the code asks whether it was given.
-      return node.questionToken && !init && this.emit(node.type) === 'f64' ? `${head}: f64 = NaN;` : this.emitChildren(node);
+      // A number left unset reads as NaN, which is how the code asks whether it was given; unset text reads as empty.
+      const checked = this.checker.getNonNullableType(this.checker.getTypeAtLocation(node.name)).flags;
+      const flags = init || checked & ts.TypeFlags.EnumLike ? 0 : checked;
+      if ((node.questionToken || node.exclamationToken) && flags & ts.TypeFlags.NumberLike) return `${head}: ${this.emit(node.type)} = NaN;`;
+      return node.exclamationToken && flags & ts.TypeFlags.StringLike ? `${head}: ${this.emit(node.type)} = '';` : this.emitChildren(node);
     }
     if (!init) return this.emitChildren(node);
     const type = this.isNumber(init) ? 'f64'
@@ -1953,7 +1959,7 @@ class Porter {
       }
       if (kind >= ts.SyntaxKind.LessThanToken && kind <= ts.SyntaxKind.ExclamationEqualsEqualsToken) return true;
     }
-    return !!(this.checker.getTypeAtLocation(inner).flags & ts.TypeFlags.BooleanLike);
+    return !!(this.checker.getNonNullableType(this.checker.getTypeAtLocation(inner)).flags & ts.TypeFlags.BooleanLike);
   }
 
   // The test JavaScript makes of a value standing where a condition goes.
@@ -1968,14 +1974,57 @@ class Porter {
       this.usePixi('orElse');
       return `orElse(${this.emitNode(node)}${/\?\./.test(node.getText(this.sf)) ? ' ?? NaN' : ''}, 0) != 0`;
     }
-    if (bare.flags & ts.TypeFlags.StringLike && type === bare) return `${this.parenthesized(node)} != ''`;
+    if (bare.flags & ts.TypeFlags.StringLike) return `${type === bare ? this.parenthesized(node) : `(${this.emit(node)} ?? '')`} != ''`;
     return `${this.parenthesized(node)} != null`;
   }
 
   // A number that may be undefined, which is NaN here.
   isOptionalNumber(node) {
     const type = this.checker.getTypeAtLocation(node);
-    return type.isUnion() && !!(this.checker.getNonNullableType(type).flags & ts.TypeFlags.NumberLike);
+    if (type.isUnion()) return !!(this.checker.getNonNullableType(type).flags & ts.TypeFlags.NumberLike);
+    // A field declared with '!' is undefined until it is set.
+    const field = ts.isPropertyAccessExpression(node) ? this.checker.getSymbolAtLocation(node.name)?.valueDeclaration : null;
+    return !!field && ts.isPropertyDeclaration(field) && !!field.exclamationToken
+      && !!(type.flags & ts.TypeFlags.NumberLike) && !(type.flags & ts.TypeFlags.EnumLike);
+  }
+
+  // A flag that may be undefined, which reads as false here.
+  isOptionalFlag(node) {
+    const type = this.checker.getTypeAtLocation(node);
+    const bare = this.checker.getNonNullableType(type);
+    return type !== bare && !!(bare.flags & ts.TypeFlags.BooleanLike);
+  }
+
+  // JavaScript falls back to a parameter's default when it is handed undefined.
+  emitForwarded(node) {
+    const call = node.parent;
+    if (!call || !(ts.isCallExpression(call) || ts.isNewExpression(call)) || this.forwarding === node) return null;
+    const index = call.arguments?.indexOf(node) ?? -1;
+    if (index < 0 || call.arguments.slice(0, index).some(ts.isSpreadElement)) return null;
+    const nothing = ts.isIdentifier(node) && node.text === 'undefined';
+    const type = this.checker.getTypeAtLocation(node);
+    if (!nothing && !(type.isUnion() && type.types.some((t) => t.flags & ts.TypeFlags.Undefined))) return null;
+    const param = this.checker.getResolvedSignature(call)?.declaration?.parameters?.[index];
+    let init = param?.initializer;
+    if (!init || param.dotDotDotToken || !this.isOwnFile(param.getSourceFile())) return null;
+    if (ts.isPrefixUnaryExpression(init) && init.operator === ts.SyntaxKind.MinusToken) init = init.operand;
+    const bare = this.checker.getNonNullableType(type);
+    const flag = !!(bare.flags & ts.TypeFlags.BooleanLike);
+    const simple = ts.isNumericLiteral(init) || ts.isStringLiteralLike(init)
+      || init.kind === ts.SyntaxKind.FalseKeyword || init.kind === ts.SyntaxKind.TrueKeyword;
+    const fallback = param.initializer.getText();
+    if (nothing && simple) return fallback;
+    if (flag && init.kind === ts.SyntaxKind.FalseKeyword) return null;
+    if (!simple || flag) {
+      this.report(node, `'${param.name.getText()}' does not fall back to its default when this is missing; pass the default here`);
+      return null;
+    }
+    this.forwarding = node;
+    const value = this.emit(node);
+    this.forwarding = null;
+    if (!(bare.flags & ts.TypeFlags.NumberLike)) return `(${value} ?? ${fallback})`;
+    this.usePixi('orElse');
+    return `orElse(${value}, ${fallback})`;
   }
 
   isString(node) {
@@ -2039,7 +2088,12 @@ class Porter {
       return this.fallback(this.isNumber(node.left) ? 'orElse' : 'eitherText', this.emit(node.left), node.right);
     }
     if (kind === ts.SyntaxKind.QuestionQuestionToken && !this.guardsIndex(node.left) && !ts.isElementAccessExpression(node.left)
+      && !this.isOptionalNumber(node.left)
       && this.checker.getTypeAtLocation(node.left).flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike)) {
+      return this.emit(node.left);
+    }
+    if (kind === ts.SyntaxKind.QuestionQuestionToken && this.isOptionalFlag(node.left)) {
+      if (node.right.kind !== ts.SyntaxKind.FalseKeyword) this.report(node, MISSING_FLAG, true);
       return this.emit(node.left);
     }
     if (kind === ts.SyntaxKind.EqualsToken && this.checker.getTypeAtLocation(node.left).flags & ts.TypeFlags.EnumLike
@@ -2072,8 +2126,20 @@ class Porter {
     const equality = { [ts.SyntaxKind.EqualsEqualsEqualsToken]: '', [ts.SyntaxKind.EqualsEqualsToken]: '',
       [ts.SyntaxKind.ExclamationEqualsEqualsToken]: '!', [ts.SyntaxKind.ExclamationEqualsToken]: '!' }[kind];
     const isNothing = (side) => (ts.isIdentifier(side) && side.text === 'undefined') || side.kind === ts.SyntaxKind.NullKeyword;
-    if (equality !== undefined && isNothing(node.right) && this.isOptionalNumber(node.left)) {
+    // A value TypeScript types as always there is missing only as the NaN or empty text a read past the end gives.
+    if (equality !== undefined && isNothing(node.right) && (this.isOptionalNumber(node.left) || this.isNumber(node.left))) {
       return `${equality}isNaN(${this.emit(node.left)})`;
+    }
+    if (equality !== undefined && isNothing(node.right) && this.isString(node.left)) {
+      return `${this.emit(node.left)} ${equality ? '!=' : '=='} ''`;
+    }
+    if (equality !== undefined && this.isOptionalNumber(node.left) && this.isOptionalNumber(node.right)) {
+      this.usePixi('sameNumber');
+      return `${equality}sameNumber(${this.emit(node.left)}, ${this.emit(node.right)})`;
+    }
+    if (equality !== undefined && this.isOptionalFlag(node.left)
+      && (isNothing(node.right) || node.right.kind === ts.SyntaxKind.FalseKeyword)) {
+      this.report(node, MISSING_FLAG, true);
     }
     if (kind === ts.SyntaxKind.InKeyword && this.dictType(node.right)) {
       return `${this.emit(node.right)}.has(${this.emit(node.left)})`;
@@ -2913,9 +2979,7 @@ class Porter {
       if (param.type && param.type.kind !== ts.SyntaxKind.AnyKeyword) {
         const written = this.emit(param.type);
         // An optional parameter is one with a default here.
-        const missing = param.questionToken && !init ? ` = ${written === 'f64' ? 'NaN' : this.defaultValue(written)}` : init;
-        const optional = param.questionToken && !init && this.defaultValue(written) === 'null';
-        parts.push(`${name}: ${optional ? this.nullable(written) : written}${missing}`);
+        parts.push(param.questionToken && !init ? this.optionalFieldLine(name, written, '').slice(0, -1) : `${name}: ${written}${init}`);
         return;
       }
       if (contextual) {

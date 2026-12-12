@@ -34,6 +34,11 @@ export function orElse(value: f64, fallback: f64): f64 {
     return isNaN(value) ? fallback : value;
 }
 
+// `a === b` for numbers that may both be missing.
+export function sameNumber(a: f64, b: f64): bool {
+    return a == b || (isNaN(a) && isNaN(b));
+}
+
 export function find<T>(items: Array<T>, test: (item: T) => bool): T? {
     for (const item of items) {
         if (test(item)) return item;

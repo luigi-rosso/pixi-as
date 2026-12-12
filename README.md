@@ -214,9 +214,12 @@ Not carried: `InertiaPlugin`, `ScrollTrigger`, `MotionPath`, CSS targets and cus
   string.
 - **An object used as a dictionary is a `Dict<T>`.** `scores['bob'] = 3`, `'bob' in scores` and
   `Object.keys(scores)` port to it. Reading a key that is not there answers zero or null rather than `undefined`.
-- **Missing is a value, not `undefined`.** A number that may be missing is `NaN`, missing text is the empty
-  string, and anything else is `null`. A list read past its end, a `Map` asked for a key it lacks and an optional
-  field all answer that way through the library's helpers (`numberAt`, `textAt`, `at`, `mapGet`, `orElse`).
+- **Missing is a value, not `undefined`.** A number that may be missing is `NaN`. Optional text and anything else
+  optional is `null`. An optional flag is `false`, and the tool marks a test that tells missing from false
+  (`visible !== false`) as needing work. A list read past its end and a field declared with `!` and never set answer
+  `NaN` for a number and the empty string for text, so a real `NaN` or `''` there reads as missing. The library's
+  helpers carry this (`numberAt`, `textAt`, `at`, `mapGet`, `orElse`, `sameNumber`), and an argument that may be
+  missing takes the parameter's default where the default is a plain value.
 - **A class is not a value.** Where code passes a class, the port passes its `Class<T>`: `XClass.create()` makes
   one and `XClass.name` names it. Statics are not reachable through it.
 - **Casts are checked.** `value as Bubble` traps when the value is not a `Bubble`, where TypeScript only trusts
