@@ -1,6 +1,5 @@
 // What JavaScript code leans on and AnimaScript has no form for.
 
-// `value ?? fallback` for a number, where NaN stands for one that was never given.
 // `a || b` for numbers: the first unless JavaScript reads it as false.
 export function either(value: f64, fallback: f64): f64 {
     return value != 0 && !isNaN(value) ? value : fallback;
@@ -10,6 +9,19 @@ export function eitherText(value: string, fallback: string): string {
     return value != "" ? value : fallback;
 }
 
+// The From forms run the fallback only when it is needed, as JavaScript does.
+export function eitherFrom(value: f64, fallback: () => f64): f64 {
+    return value != 0 && !isNaN(value) ? value : fallback();
+}
+
+export function eitherTextFrom(value: string, fallback: () => string): string {
+    return value != "" ? value : fallback();
+}
+
+export function orElseFrom(value: f64, fallback: () => f64): f64 {
+    return isNaN(value) ? fallback() : value;
+}
+
 // Sets a list's length as JavaScript does, with `fill` standing where the new items are undefined.
 export function resize<T>(items: Array<T>, length: f64, fill: T): void {
     let wanted = <i32>length;
@@ -17,6 +29,7 @@ export function resize<T>(items: Array<T>, length: f64, fill: T): void {
     while (items.length < wanted) items.push(fill);
 }
 
+// `value ?? fallback` for a number, where NaN stands for one that was never given.
 export function orElse(value: f64, fallback: f64): f64 {
     return isNaN(value) ? fallback : value;
 }

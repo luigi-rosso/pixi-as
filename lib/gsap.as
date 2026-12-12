@@ -186,8 +186,23 @@ export class TweenProp {
     }
 }
 
-export function tweenProp(read: () => f64, write: (value: f64) => void, to: f64): TweenProp {
-    return new TweenProp(read, write, to);
+// Tweened through props alone, yet found by killTweensOf under the object it stands for.
+class StandIn extends Tweenable {
+    object: Tweenable;
+
+    constructor(object: Tweenable) {
+        super();
+        this.object = object;
+    }
+}
+
+export function standIn<T>(object: T): Tweenable {
+    return new StandIn(changetype<Tweenable>(object));
+}
+
+// Holds the object the tween started on, as GSAP holds its target.
+export function tweenProp<T>(object: T, read: (object: T) => f64, write: (object: T, value: f64) => void, to: f64): TweenProp {
+    return new TweenProp((): f64 => read(object), (value: f64): void => { write(object, value); }, to);
 }
 
 export class TweenVars {
@@ -315,6 +330,7 @@ export class Animation {
     private last: f64 = -1;
     private lastIteration: f64 = 0;
     private settled: Promise<void>? = null;
+    private afterwards: (() => void)? = null;
 
     protected configure(vars: TweenVars, defaults: TweenVars?): void {
         let duration = vars.duration;
@@ -374,6 +390,9 @@ export class Animation {
         if (done) {
             let completed = this.onComplete;
             if (completed != null) completed();
+            let after = this.afterwards;
+            this.afterwards = null;
+            if (after != null) after();
             let settled = this.settled;
             if (settled != null) settled.resolve();
             this.settled = null;
@@ -386,12 +405,10 @@ export class Animation {
         return this.settled!;
     }
 
+    // GSAP keeps one callback, which the next call replaces.
     then(done: () => void): Animation {
-        let before = this.onComplete;
-        this.onComplete = () => {
-            if (before != null) before();
-            done();
-        };
+        if (this.last >= this.totalDuration()) done();
+        else this.afterwards = done;
         return this;
     }
 
@@ -688,7 +705,9 @@ export class Tween extends Animation {
 
     override hasTarget(target: Tweenable): bool {
         for (let i = 0; i < this.states.length; i++) {
-            if (this.states[i].target == target) return true;
+            let own = this.states[i].target;
+            if (own == target) return true;
+            if (own instanceof StandIn && changetype<StandIn>(own).object == target) return true;
         }
         return false;
     }

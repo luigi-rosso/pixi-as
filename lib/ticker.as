@@ -14,6 +14,9 @@ export class Ticker {
 
     private callbacks: Array<TickerCallback> = [];
     private onceFlags: Array<bool> = [];
+    // The object a method was added with, kept only to be compared.
+    private owners: Array<Ticker?> = [];
+    private methods: Array<string> = [];
     private static sharedTicker: Ticker? = null;
 
     static get shared(): Ticker {
@@ -33,22 +36,44 @@ export class Ticker {
     }
 
     add(fn: TickerCallback): Ticker {
-        this.callbacks.push(fn);
-        this.onceFlags.push(false);
-        return this;
+        return this.push(fn, false, null, "");
     }
 
     addOnce(fn: TickerCallback): Ticker {
-        this.callbacks.push(fn);
-        this.onceFlags.push(true);
-        return this;
+        return this.push(fn, true, null, "");
     }
 
     remove(fn: TickerCallback): Ticker {
-        let index = this.callbacks.indexOf(fn);
+        return this.drop(this.callbacks.indexOf(fn));
+    }
+
+    // A method added with its object, which JavaScript finds again by that pair.
+    addMethod<T>(context: T, name: string, fn: TickerCallback, once: bool = false): Ticker {
+        return this.push(fn, once, changetype<Ticker>(context), name);
+    }
+
+    removeMethod<T>(context: T, name: string): Ticker {
+        let owner = changetype<Ticker>(context);
+        for (let i = 0; i < this.owners.length; i++) {
+            if (this.owners[i] == owner && this.methods[i] == name) return this.drop(i);
+        }
+        return this;
+    }
+
+    private push(fn: TickerCallback, once: bool, owner: Ticker?, method: string): Ticker {
+        this.callbacks.push(fn);
+        this.onceFlags.push(once);
+        this.owners.push(owner);
+        this.methods.push(method);
+        return this;
+    }
+
+    private drop(index: i32): Ticker {
         if (index >= 0) {
             this.callbacks.splice(index, 1);
             this.onceFlags.splice(index, 1);
+            this.owners.splice(index, 1);
+            this.methods.splice(index, 1);
         }
         return this;
     }
@@ -64,6 +89,8 @@ export class Ticker {
     destroy(): void {
         this.callbacks = [];
         this.onceFlags = [];
+        this.owners = [];
+        this.methods = [];
         this.started = false;
     }
 

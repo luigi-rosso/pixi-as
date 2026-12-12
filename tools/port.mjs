@@ -1729,6 +1729,19 @@ class Porter {
     return this.emitChildren(node);
   }
 
+  hasEffects(node) {
+    if (ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isAwaitExpression(node)) return true;
+    return ts.forEachChild(node, (child) => this.hasEffects(child)) ?? false;
+  }
+
+  // JavaScript runs the right side only when the left is missing, so one that does something waits in a function.
+  fallback(helper, left, right) {
+    const lazy = this.hasEffects(right);
+    const name = lazy ? `${helper}From` : helper;
+    this.usePixi(name);
+    return `${name}(${left}, ${lazy ? `(): ${helper === 'eitherText' ? 'string' : 'f64'} => ` : ''}${this.emit(right)})`;
+  }
+
   isPureAccess(node) {
     return ts.isIdentifier(node) || node.kind === ts.SyntaxKind.ThisKeyword
       || (ts.isPropertyAccessExpression(node) && this.isPureAccess(node.expression));
@@ -2007,9 +2020,8 @@ class Porter {
     }
     if (kind === ts.SyntaxKind.BarBarToken && !this.isCondition(node) && this.yieldsValue(node)) {
       const helper = this.isNumber(node.right) ? 'either' : 'eitherText';
-      this.usePixi(helper);
-      const left = this.emit(node.left);
-      return `${helper}(${left}${helper === 'eitherText' && this.checker.getTypeAtLocation(node.left).isUnion() ? " ?? ''" : ''}, ${this.emit(node.right)})`;
+      const missing = helper === 'eitherText' && this.checker.getTypeAtLocation(node.left).isUnion() ? " ?? ''" : '';
+      return this.fallback(helper, `${this.emit(node.left)}${missing}`, node.right);
     }
     if ((kind === ts.SyntaxKind.AmpersandAmpersandToken || kind === ts.SyntaxKind.BarBarToken)
       && this.isBooleanish(node.left) !== this.isBooleanish(node.right)) {
@@ -2024,9 +2036,7 @@ class Porter {
     if (kind === ts.SyntaxKind.QuestionQuestionToken && ts.isElementAccessExpression(node.left)
       && (this.isNumber(node.left) || this.isString(node.left))
       && this.checker.isArrayType(this.checker.getTypeAtLocation(node.left.expression))) {
-      const helper = this.isNumber(node.left) ? 'orElse' : 'eitherText';
-      this.usePixi(helper);
-      return `${helper}(${this.emit(node.left)}, ${this.emit(node.right)})`;
+      return this.fallback(this.isNumber(node.left) ? 'orElse' : 'eitherText', this.emit(node.left), node.right);
     }
     if (kind === ts.SyntaxKind.QuestionQuestionToken && !this.guardsIndex(node.left) && !ts.isElementAccessExpression(node.left)
       && this.checker.getTypeAtLocation(node.left).flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike)) {
@@ -2056,9 +2066,8 @@ class Porter {
       return between(this.emit(node.left), this.isIntExpression(node.right) ? this.emit(node.right) : `<i32>${this.parenthesized(node.right)}`);
     }
     if (kind === ts.SyntaxKind.QuestionQuestionToken && this.isOptionalNumber(node.left)) {
-      this.usePixi('orElse');
       const chained = /\?\./.test(node.left.getText(this.sf)) ? ' ?? NaN' : '';
-      return `orElse(${this.emit(node.left)}${chained}, ${this.emit(node.right)})`;
+      return this.fallback('orElse', `${this.emit(node.left)}${chained}`, node.right);
     }
     const equality = { [ts.SyntaxKind.EqualsEqualsEqualsToken]: '', [ts.SyntaxKind.EqualsEqualsToken]: '',
       [ts.SyntaxKind.ExclamationEqualsEqualsToken]: '!', [ts.SyntaxKind.ExclamationEqualsToken]: '!' }[kind];
@@ -2353,9 +2362,9 @@ class Porter {
       const vars = ts.isObjectLiteralExpression(arg) && this.checker.getContextualType(arg);
       if (vars && this.checker.typeToString(vars) === 'TweenVars') return this.emitGsapVars(arg, target);
       if (arg === target && !this.isTweenable(arg)) {
-        // The vars reach the object themselves, so the tween needs no target.
-        this.usePixi('Tweenable');
-        return 'new Tweenable()';
+        // The vars reach the object themselves; the stand in lets killTweensOf find the tween.
+        this.usePixi('standIn');
+        return `standIn(${this.emit(arg)})`;
       }
       return this.emit(arg);
     });
@@ -2365,6 +2374,8 @@ class Porter {
   isTweenable(node) {
     let type = this.checker.getNonNullableType(this.checker.getTypeAtLocation(node));
     if (this.checker.isArrayType(type)) type = this.checker.getTypeArguments(type)[0];
+    // 'this' is typed as a parameter bounded by its class.
+    if (type.flags & ts.TypeFlags.TypeParameter) type = this.checker.getBaseConstraintOfType(type) ?? type;
     const seen = new Set();
     const visit = (t) => {
       if (!t || seen.has(t)) return false;
@@ -2416,13 +2427,16 @@ class Porter {
       const config = /^(on[A-Z]|duration$|delay$|ease$|repeat|yoyo$|stagger|paused$|defaults$|keyframes$|physics2D$)/.test(name);
       if (!config && (!tweenable || !tweenFields().has(name))) {
         // Reached through code: any number on any object.
-        if (!target || !this.isPureAccess(target) || !this.isNumber(init)) {
+        const owner = target && this.isPureAccess(target) && this.isNumber(init)
+          ? this.typeName(this.checker.getNonNullableType(this.checker.getTypeAtLocation(target)), target) : null;
+        if (!owner) {
           this.report(property, `tweens do not know '${name}' here; tween it from onUpdate instead`, true);
           plain.push(this.emit(property));
           return;
         }
-        const at = `${this.emit(target)}.${name}`;
-        props.push(`tweenProp((): f64 => ${at}, (value: f64): void => { ${at} = value; }, ${this.emit(init)})`);
+        this.registerType(owner);
+        props.push(`tweenProp<${owner}>(${this.emit(target)}, (o: ${owner}): f64 => o.${name}, `
+          + `(o: ${owner}, value: f64): void => { o.${name} = value; }, ${this.emit(init)})`);
         return;
       }
       if (name === 'stagger' && ts.isObjectLiteralExpression(init)) {
@@ -2573,6 +2587,9 @@ class Porter {
         this.usePixi('toLocaleString');
         return `toLocaleString(${this.emit(callee.expression)})`;
       }
+      const ticked = ['add', 'addOnce', 'remove'].includes(method) && node.arguments.length > 1
+        && this.checker.getTypeAtLocation(callee.expression).getSymbol()?.name === 'Ticker' && this.emitTickerMethod(node);
+      if (ticked) return ticked;
       if (method === 'toFixed' && this.isNumber(callee.expression)) {
         this.useRive('rive/format', 'formatFixed');
         const digits = node.arguments.length ? this.emit(node.arguments[0]) : '0';
@@ -2656,10 +2673,32 @@ class Porter {
     const wanted = slot ? this.expectedParameters(at, slot) : own;
     if (wanted.some((p) => !p.type)) return null;
     const passed = wanted.slice(0, own.length).map((p) => p.name);
-    const params = wanted.map((p, index) => `${index < own.length ? p.name : `_${p.name}`}: ${p.type}`);
+    const names = wanted.map((p, index) => (index < own.length ? p.name : `_${p.name}`));
+    // A bare method would come back here if emitted whole.
+    const callee = at === access ? `${this.emit(access.expression)}.${access.name.text}` : this.emit(access);
+    const call = `${callee}(${[...bound.map((a) => this.emit(a)), ...passed].join(', ')})`;
+    // The slot types its extra parameters itself, a list's index as an integer.
+    if (wanted.length > own.length) return `(${names.join(', ')}) => ${call}`;
+    const params = wanted.map((p, index) => `${names[index]}: ${p.type}`);
     const result = this.typeName(signature.getReturnType(), at) ?? 'void';
     for (const type of [result, ...wanted.map((p) => p.type)]) this.registerType(type);
-    return `(${params.join(', ')}): ${result} => ${this.emit(access)}(${[...bound.map((a) => this.emit(a)), ...passed].join(', ')})`;
+    return `(${params.join(', ')}): ${result} => ${call}`;
+  }
+
+  // A ticker finds a method again by the object it was added with, which a fresh function cannot stand for.
+  emitTickerMethod(node) {
+    const [fn, context] = node.arguments;
+    const ticker = this.emit(node.expression.expression);
+    const method = node.expression.name.text;
+    if (node.arguments.length > 2) this.report(node, 'a ticker priority is not carried; callbacks run in the order they were added');
+    if (context.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(context) && context.text === 'undefined')) {
+      return `${ticker}.${method}(${this.emit(fn)})`;
+    }
+    if (!ts.isPropertyAccessExpression(fn) || !this.isPureAccess(context)) return null;
+    const key = `${this.emit(context)}, '${fn.name.text}'`;
+    if (method === 'remove') return `${ticker}.removeMethod(${key})`;
+    const value = this.emitMethodValue(fn, [], fn);
+    return value && `${ticker}.addMethod(${key}, ${value}${method === 'addOnce' ? ', true' : ''})`;
   }
 
   isOwnMethod(access) {

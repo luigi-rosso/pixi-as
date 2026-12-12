@@ -140,7 +140,11 @@ declares and exports things stays a module.
 - Types across files: one TypeScript program for the whole project, so a type another file declares is imported
   where the port needs to write it.
 - Optional and nullable numbers to `f64` with `NaN` for missing, and the tests on them (`x ?? 1`, `x === undefined`,
-  `if (x)`, `x || 1`) to `orElse`, `isNaN` and `either`.
+  `if (x)`, `x || 1`) to `orElse`, `isNaN` and `either`. A fallback that does something (`cached || make()`) waits
+  in a function, so it runs only when it is needed.
+- A method passed as a value (`list.forEach(this.handle)`) to a function that calls it, and a method the ticker
+  takes with its object (`ticker.add(screen.update, screen)`, and the matching `remove`) to `addMethod` and
+  `removeMethod`.
 - A class passed around as a value (`pool.get(Bubble)`, `systems.add(LevelSystem)`) to a `Class<T>` value declared
   beside the class, and `new Ctor()` on such a value to `Ctor.create()`.
 - An interface with optional members that classes implement to a base class they extend.
@@ -190,7 +194,8 @@ Most Pixi games animate with GSAP, so the library carries a small one of its own
 `gsap.to(sprite, { pixi: { scale: 2, tint: 0xff0000 }, duration: 1, ease: 'back.out' })` works as written; so do
 `gsap.timeline()` with position strings and labels, `stagger`, `repeat`, `yoyo`, `keyframes`, relative values
 (`'+=100'`), `gsap.utils` and `delayedCall`. Targets are library objects (`Container`, `Point`) or anything that
-extends `Tweenable`; the tool turns a tween of a plain object's own properties into `props: [tweenProp(...)]`.
+extends `Tweenable`; the tool turns a tween of a plain object's own properties into `props: [tweenProp(...)]` on a
+`standIn(object)` target, so `gsap.killTweensOf(object)` still finds it.
 Not carried: `InertiaPlugin`, `ScrollTrigger`, `MotionPath`, CSS targets and custom eases.
 
 ## Differences to know about
