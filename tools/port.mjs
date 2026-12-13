@@ -125,6 +125,10 @@ function libExports() {
 
 const projectFacts = new WeakMap();
 
+function isAbsent(node) {
+  return node.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(node) && node.text === 'undefined');
+}
+
 function aliased(checker, symbol) {
   return symbol && symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
 }
@@ -1040,7 +1044,7 @@ class Porter {
       : this.typeName(declared, decl, true, decl.name.text);
     if (name) return name;
     const init = decl.initializer;
-    const startsNull = !init || init.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(init) && init.text === 'undefined');
+    const startsNull = !init || isAbsent(init);
     if (!startsNull) {
       name = this.expressionType(init, decl.name.text);
       if (name) return name;
@@ -2352,12 +2356,11 @@ class Porter {
     }
     const equality = { [ts.SyntaxKind.EqualsEqualsEqualsToken]: '', [ts.SyntaxKind.EqualsEqualsToken]: '',
       [ts.SyntaxKind.ExclamationEqualsEqualsToken]: '!', [ts.SyntaxKind.ExclamationEqualsToken]: '!' }[kind];
-    const isNothing = (side) => (ts.isIdentifier(side) && side.text === 'undefined') || side.kind === ts.SyntaxKind.NullKeyword;
     // A value TypeScript types as always there is missing only as the NaN or empty text a read past the end gives.
-    if (equality !== undefined && isNothing(node.right) && (this.isOptionalNumber(node.left) || this.isNumber(node.left))) {
+    if (equality !== undefined && isAbsent(node.right) && (this.isOptionalNumber(node.left) || this.isNumber(node.left))) {
       return `${equality}isNaN(${this.emit(node.left)})`;
     }
-    if (equality !== undefined && isNothing(node.right) && this.isString(node.left)) {
+    if (equality !== undefined && isAbsent(node.right) && this.isString(node.left)) {
       return `${this.emit(node.left)} ${equality ? '!=' : '=='} ''`;
     }
     if (equality !== undefined && this.isOptionalNumber(node.left) && this.isOptionalNumber(node.right)) {
@@ -2365,7 +2368,7 @@ class Porter {
       return `${equality}sameNumber(${this.emit(node.left)}, ${this.emit(node.right)})`;
     }
     if (equality !== undefined && this.isOptionalFlag(node.left)
-      && (isNothing(node.right) || node.right.kind === ts.SyntaxKind.FalseKeyword)) {
+      && (isAbsent(node.right) || node.right.kind === ts.SyntaxKind.FalseKeyword)) {
       this.report(node, MISSING_FLAG, true);
     }
     if (kind === ts.SyntaxKind.InKeyword && this.dictType(node.right)) {
@@ -2432,6 +2435,63 @@ class Porter {
         const type = decl.type ? this.emit(decl.type) : (this.inferVariableType(decl) ?? 'Container?');
         return type.endsWith('?');
       }
+      return this.maybeNull(expression);
+    }
+    return false;
+  }
+
+  maybeNull(identifier) {
+    const symbol = this.symbolOf(identifier);
+    return this.startsNull(symbol, identifier) && !this.provenThere(identifier, symbol);
+  }
+
+  // A value that may be null here though TypeScript reads it as there: a variable started from a read
+  // that answers null past a list's end, or one TypeScript narrowed by a test AnimaScript does not follow.
+  startsNull(symbol, use) {
+    const decl = symbol?.valueDeclaration;
+    if (!decl || !(ts.isVariableDeclaration(decl) || ts.isParameter(decl))) return false;
+    const init = ts.isVariableDeclaration(decl) && !decl.type ? decl.initializer : null;
+    if (init && ts.isElementAccessExpression(init)) {
+      return this.isNumber(init.argumentExpression) && this.tolerantRead(init, this.checker.getTypeAtLocation(init.expression)) === 'at';
+    }
+    if (init && ts.isCallExpression(init)) return !!this.takenHelper(init)?.endsWith('From');
+    const declared = this.checker.getTypeOfSymbol(symbol);
+    const here = this.checker.getTypeAtLocation(use);
+    return declared.isUnion() && declared.types.some((member) => member.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined))
+      && here === this.checker.getNonNullableType(here);
+  }
+
+  // Whether a test AnimaScript follows already shows the variable is there at this use.
+  provenThere(use, symbol) {
+    const names = (node) => ts.isIdentifier(node) && this.symbolOf(node) === symbol;
+    const shows = (node, when) => {
+      if (ts.isParenthesizedExpression(node)) return shows(node.expression, when);
+      if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) return shows(node.operand, !when);
+      if (names(node)) return when;
+      if (!ts.isBinaryExpression(node)) return false;
+      const kind = node.operatorToken.kind;
+      if (kind === (when ? ts.SyntaxKind.AmpersandAmpersandToken : ts.SyntaxKind.BarBarToken)) return shows(node.left, when) || shows(node.right, when);
+      const differs = kind === ts.SyntaxKind.ExclamationEqualsToken || kind === ts.SyntaxKind.ExclamationEqualsEqualsToken;
+      const equals = kind === ts.SyntaxKind.EqualsEqualsToken || kind === ts.SyntaxKind.EqualsEqualsEqualsToken;
+      return (when ? differs : equals) && ((names(node.left) && isAbsent(node.right)) || (names(node.right) && isAbsent(node.left)));
+    };
+    const leaves = (statement) => {
+      const last = ts.isBlock(statement) ? statement.statements.at(-1) : statement;
+      return !!last && (ts.isReturnStatement(last) || ts.isThrowStatement(last) || ts.isContinueStatement(last) || ts.isBreakStatement(last));
+    };
+    const assigns = (node) => (ts.isBinaryExpression(node) && names(node.left)
+      && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment)
+      || (!ts.isFunctionLike(node) && !!ts.forEachChild(node, assigns));
+    for (let child = use, parent = use.parent; parent; child = parent, parent = parent.parent) {
+      if (ts.isIfStatement(parent) && child !== parent.expression && shows(parent.expression, child === parent.thenStatement)) return true;
+      if (ts.isConditionalExpression(parent) && child !== parent.condition && shows(parent.condition, child === parent.whenTrue)) return true;
+      if (ts.isBinaryExpression(parent) && child === parent.right) {
+        const kind = parent.operatorToken.kind;
+        if (kind === ts.SyntaxKind.AmpersandAmpersandToken && shows(parent.left, true)) return true;
+        if (kind === ts.SyntaxKind.BarBarToken && shows(parent.left, false)) return true;
+      }
+      if (ts.isBlock(parent) && parent.statements.slice(0, parent.statements.indexOf(child)).some((earlier) => assigns(earlier)
+        || (ts.isIfStatement(earlier) && !earlier.elseStatement && shows(earlier.expression, false) && leaves(earlier.thenStatement)))) return true;
     }
     return false;
   }
@@ -2470,7 +2530,8 @@ class Porter {
       && this.checker.getTypeAtLocation(node.expression).getSymbol()?.name === 'Graphics' ? GRAPHICS_V7.get(name) : name;
     const receiver = this.checker.getTypeAtLocation(node.expression);
     const certain = node.questionDotToken && !(receiver.flags & ts.TypeFlags.Any) && this.checker.getNonNullableType(receiver) === receiver
-      && !ts.isElementAccessExpression(node.expression);
+      && !ts.isElementAccessExpression(node.expression)
+      && !(ts.isIdentifier(node.expression) && this.maybeNull(node.expression));
     const dot = certain ? '.' : this.slice(node.expression.end, node.name.getStart(this.sf));
     return `${object}${assert}${dot}${renamed}`;
   }
@@ -2547,6 +2608,13 @@ class Porter {
   // `pop` and `shift` answer undefined for an empty list in JavaScript and trap here. Where the code
   // tests what it got, or the list holds numbers, a helper answers null or NaN instead.
   emitTaken(node) {
+    const helper = this.takenHelper(node);
+    if (!helper) return null;
+    this.usePixi(helper);
+    return `${helper}(${this.emit(node.expression.expression)})`;
+  }
+
+  takenHelper(node) {
     const callee = node.expression;
     if (!ts.isPropertyAccessExpression(callee) || node.arguments.length || !['pop', 'shift'].includes(callee.name.text)) return null;
     const listType = this.checker.getTypeAtLocation(callee.expression);
@@ -2554,11 +2622,8 @@ class Porter {
     const element = this.checker.getTypeArguments(listType)[0];
     if (!element || element.flags & (ts.TypeFlags.Any | ts.TypeFlags.EnumLike)) return null;
     const name = this.typeName(element, node, false);
-    const helper = name === 'f64' ? `${callee.name.text}Number`
-      : name && name !== 'bool' && name !== 'string' && this.isNullTested(node) ? `${callee.name.text}From` : null;
-    if (!helper) return null;
-    this.usePixi(helper);
-    return `${helper}(${this.emit(callee.expression)})`;
+    if (name === 'f64') return `${callee.name.text}Number`;
+    return name && name !== 'bool' && name !== 'string' && this.isNullTested(node) ? `${callee.name.text}From` : null;
   }
 
   // An index a loop over the same list keeps inside it.
@@ -2586,7 +2651,7 @@ class Porter {
     const kind = parent.operatorToken.kind;
     if (kind === ts.SyntaxKind.QuestionQuestionToken) return parent.left === node;
     return kind >= ts.SyntaxKind.EqualsEqualsToken && kind <= ts.SyntaxKind.ExclamationEqualsEqualsToken
-      && (other.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(other) && other.text === 'undefined'));
+      && isAbsent(other);
   }
 
   // Whether a read's value is checked for being there, at once or through the variable it starts.
@@ -3029,7 +3094,7 @@ class Porter {
     const ticker = this.emit(node.expression.expression);
     const method = node.expression.name.text;
     if (node.arguments.length > 2) this.report(node, 'a ticker priority is not carried; callbacks run in the order they were added');
-    if (context.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(context) && context.text === 'undefined')) {
+    if (isAbsent(context)) {
       return `${ticker}.${method}(${this.emit(fn)})`;
     }
     if (!ts.isPropertyAccessExpression(fn) || !this.isPureAccess(context)) return null;
