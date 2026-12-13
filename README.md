@@ -23,8 +23,13 @@ hand edits, and the ones that compile are rendered and compared with PixiJS's re
   tween and keyboard input) ports, builds and runs with no hand edits.
 - PixiJS's open game [Bubbo Bubbo](https://github.com/pixijs/open-games/tree/main/bubbo-bubbo) (55 files, 8,100
   lines, with GSAP, `@pixi/ui`, `@pixi/sound`, `pixi-filters`, `typed-signals` and AssetPack) ports and plays from
-  the title screen to the results screen. The tool ports 48 of its files; 7 are rewritten by hand and 35 small edits
+  the title screen to the results screen. The tool ports 48 of its files; 7 are rewritten by hand and 33 small edits
   finish the rest. [A real game](#a-real-game-bubbo-bubbo) says what those were.
+- PixiJS's open game [Puzzling Potions](https://github.com/pixijs/open-games/tree/main/puzzling-potions) (64 files,
+  7,000 lines, a match three with GSAP's `CustomEase`, `@pixi/ui`, `@pixi/sound`, Spine and AssetPack) ports and
+  plays from the home screen through a game to the results, with its popups. The tool ports 59 of its files; 5 are
+  rewritten by hand and 15 small edits finish the rest. Its two Spine animations are not drawn.
+  [A second game](#a-second-game-puzzling-potions) says what those were.
 
 What is missing is listed under [Coverage](#coverage).
 
@@ -154,6 +159,20 @@ declares and exports things stays a module.
   the end, and a list grown through `length`.
 - `a && b()` as a statement, `Map` and `Set` `forEach`, `array.push(...list)`, `[...a, ...b]`, `Array.from`,
   `this.method.bind(this)`, rest parameters, overload signatures, `await` of a tween.
+- Writes JavaScript grows a list for and AnimaScript traps on: `list[list.length] = x` to `put`, and `pop` and
+  `shift` of a list that may be empty to `popFrom` and `shiftFrom`.
+- `constructor(options: Partial<Options> = {})` with `{ ...defaults, ...options }`: where `Options` is
+  `typeof defaults`, the class starts with the defaults' own values, so a field the caller leaves out keeps them.
+- An interface that extends a library class and that classes satisfy by shape alone (`interface AppScreen extends
+  Container`) to a base class those classes extend, and a class passed where its classes go to
+  `XClass.widen<AppScreen>()`.
+- An unnamed object whose fields match a shape the project names takes that name, and an object or class passed
+  where a shape with fewer fields is wanted is passed as a copy of those fields.
+- Bitwise operators and `Math.imul` on 32 bit integers as JavaScript computes them, and a `Math` function handed
+  over as a value (`random = Math.random`).
+- `return new Promise((resolve) => ...)`, `[a, b] = [b, a]`, `this['member']`, a parameter a nested function writes
+  to, `String(x)`, `Boolean(x)`, and a `Record` with number keys.
+- A listener or interface method that takes fewer parameters than its slot hands over.
 
 It reports and leaves for you: imports of other npm packages and JSON files, `try`/`catch`, union types with no
 shared base class, `any` it cannot resolve, statics read through a class value, DOM calls beyond the few the
@@ -182,10 +201,11 @@ library stands in for, and library members that do not exist yet.
 | `TilingSprite` | yes, for whole image textures |
 | `NineSliceSprite` | yes |
 | `Color` | yes |
-| GSAP: `gsap.to`, `from`, `fromTo`, `set`, timelines, eases, stagger, keyframes, `PixiPlugin` properties, `Physics2DPlugin` | yes, in `lib/gsap.as`; see below |
+| GSAP: `gsap.to`, `from`, `fromTo`, `set`, timelines, eases, `CustomEase`, stagger, keyframes, `getTweensOf`, `PixiPlugin` properties, `Physics2DPlugin` | yes, in `lib/gsap.as`; see below |
 | `@pixi/ui`: `Button`, `ButtonContainer`, `FancyButton`, `Switcher`, `CheckBox`, `List`, `RadioGroup`, `ProgressBar`, `Slider` | yes, in `lib/ui.as`; written from the package's documented behaviour, not checked against its source |
 | `@pixi/sound`: `sound.add`, `play`, `stop`, volume, mute, loop, `Sound.from` | yes, in `lib/sound.as`, for wav, mp3 and flac; `speed` is not supported |
 | `typed-signals`: `Signal` with `connect`, `emit`, `disconnect` | yes, as `Signal0` to `Signal3` by the count of arguments |
+| Spine (`@esotericsoftware/spine-pixi-v8`) | no; `Spine` is a stand-in in `lib/spine.as` that draws nothing, so a game that uses it runs without its skeletons |
 | `ParticleContainer` as its own class, video, GIF, `DOMContainer`, `cacheAsTexture` | not yet; `cacheAsTexture` is accepted and does nothing |
 
 ### GSAP
@@ -196,7 +216,8 @@ Most Pixi games animate with GSAP, so the library carries a small one of its own
 (`'+=100'`), `gsap.utils` and `delayedCall`. Targets are library objects (`Container`, `Point`) or anything that
 extends `Tweenable`; the tool turns a tween of a plain object's own properties into `props: [tweenProp(...)]` on a
 `standIn(object)` target, so `gsap.killTweensOf(object)` still finds it.
-Not carried: `InertiaPlugin`, `ScrollTrigger`, `MotionPath`, CSS targets and custom eases.
+`CustomEase.create(name, path)` takes an SVG path of cubic curves or four bezier numbers.
+Not carried: `InertiaPlugin`, `ScrollTrigger`, `MotionPath`, CSS targets and eases written as functions.
 
 ## Differences to know about
 
@@ -221,7 +242,8 @@ Not carried: `InertiaPlugin`, `ScrollTrigger`, `MotionPath`, CSS targets and cus
   helpers carry this (`numberAt`, `textAt`, `at`, `mapGet`, `orElse`, `sameNumber`), and an argument that may be
   missing takes the parameter's default where the default is a plain value.
 - **A class is not a value.** Where code passes a class, the port passes its `Class<T>`: `XClass.create()` makes
-  one and `XClass.name` names it. Statics are not reachable through it.
+  one and `XClass.name` names it. Statics are not reachable through it, and neither is a constructor that takes
+  arguments.
 - **Casts are checked.** `value as Bubble` traps when the value is not a `Bubble`, where TypeScript only trusts
   it. Code that leans on an unchecked cast, a class that matches an interface by shape alone, or `any` needs a
   real type.
@@ -253,14 +275,14 @@ Written by hand, because there is nothing to port them to or the code leans on `
 - `game/Stats.ts`, `utils/i18n.ts`: objects indexed by `keyof typeof`. Here a `Dict`.
 - `utils/device.ts`: reads the user agent, which a Rive script cannot.
 
-Edited after the tool, 35 replacements over 14 files:
+Edited after the tool, 33 replacements over 13 files:
 
 - Calls to the storage accessors, now reads and writes of its fields.
 - Screen data: the three `prepare(data)` signatures and the two calls that pass a data literal.
 - A static read through a class value (`Class.SYSTEM_ID`), now the class's name.
 - A parameter that is a row number or the words `'top'` and `'bottom'`, split in two.
 - A list holding two unrelated classes, given a base class.
-- Two classes TypeScript accepts as a `System` and a screen by shape alone, now saying so.
+- A class TypeScript accepts as a `System` by shape alone, now saying so.
 - A stand-in object cast to `Bubble` and never checked, now typed as what it is.
 - A call that hands the pool a class where it means an instance, which `any` hid.
 - The page visibility listeners, which have nothing to listen to.
@@ -268,13 +290,45 @@ Edited after the tool, 35 replacements over 14 files:
 What is not checked: the game was played in the headless previewer by scripted clicks, so sound was not heard,
 and it was not compared side by side with the original running in a browser.
 
+## A second game: Puzzling Potions
+
+`samples/potions` holds the same for PixiJS's match three game. It was ported to see what a second game would run
+into, and what it ran into that was not particular to it went into the tool and the library.
+
+```sh
+node tools/port.mjs vendor/open-games/puzzling-potions/src out/potions --assets=vendor/open-games/puzzling-potions/raw-assets
+node samples/potions/finish.mjs out/potions
+rive out/potions
+```
+
+Written by hand:
+
+- `utils/storage.ts`, `utils/assets.ts`, `utils/pool.ts`: as in Bubbo Bubbo, `localStorage` with JSON, a fetched
+  manifest and a pool keyed by constructor.
+- `utils/throttle.ts`: a `Record<string, unknown>` of timeout handles. Here a list of the names still waiting.
+- `ui/Label.ts`: a `Text` whose style is the game's defaults spread under the caller's `TextStyle` or options.
+
+Edited after the tool, 15 replacements over 9 files:
+
+- A table of classes built with arguments (`new availableSpecials[name](match3, type)`), now a function.
+- A static read through a class value (`ctor.assetBundles`), now looked up by the class's name.
+- Texts read by a name made at run time (`i18n[mode + 'Mode']`).
+- `randomItem`, which picks from a list or from an object's values, now from a list only.
+- A reach into a tween's private promise (`tween['_prom']()`), now `tween.settle()`.
+- A `name` field and a `tint` accessor declared over the library's own.
+- `tileTransform.rotation`, here `tileRotation`, and the version number Vite defines at build time.
+
+The dragon and the cauldron are Spine animations and are not drawn; everything placed on them is. Checked the same
+way as Bubbo Bubbo: played headless by scripted pointer events through the home screen, a game with matches, the
+results, and the settings and pause popups.
+
 ## Layout
 
 ```
 lib/        the library; lib/pixi.as exports all of it
 tools/      port.mjs, the porting tool; examples.mjs, the scoreboard
 examples/   official PixiJS examples as the tool ported them, and their assets
-samples/    TypeScript sources to try the tool on, and what finishes Bubbo Bubbo by hand
+samples/    TypeScript sources to try the tool on, and what finishes Bubbo Bubbo and Puzzling Potions by hand
 fonts/      Arimo, the fallback font (SIL Open Font License)
 ```
 

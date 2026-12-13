@@ -33,6 +33,8 @@ const TYPE_NAMES = new Map([
   ['FederatedWheelEvent', 'FederatedPointerEvent'],
   ['ColorSource', 'f64'],
   ['Renderer', 'RendererInfo'],
+  ['TextStyleOptions', 'TextStyle'],
+  ['TweenTarget', 'Tweenable'],
 ]);
 
 // Browser event types, which are all one class in the library.
@@ -62,6 +64,15 @@ const LIBRARY_SHAPES = new Map([['texture,time', 'FrameObject']]);
 const GRAPHICS_V7 = new Map([['drawCircle', 'circle'], ['drawEllipse', 'ellipse'], ['drawPolygon', 'poly'], ['drawRect', 'rect'],
   ['drawRoundedRect', 'roundRect'], ['drawStar', 'star']]);
 const CONTEXT_TRANSFORMS = new Set(['scale', 'translate', 'rotate']);
+// JavaScript's bitwise operators work on 32 bit integers and answer a number.
+const BITWISE = new Map([
+  [ts.SyntaxKind.AmpersandToken, '&'], [ts.SyntaxKind.BarToken, '|'], [ts.SyntaxKind.CaretToken, '^'],
+  [ts.SyntaxKind.LessThanLessThanToken, '<<'], [ts.SyntaxKind.GreaterThanGreaterThanToken, '>>'],
+  [ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken, '>>>'],
+  [ts.SyntaxKind.AmpersandEqualsToken, '&='], [ts.SyntaxKind.BarEqualsToken, '|='], [ts.SyntaxKind.CaretEqualsToken, '^='],
+  [ts.SyntaxKind.LessThanLessThanEqualsToken, '<<='], [ts.SyntaxKind.GreaterThanGreaterThanEqualsToken, '>>='],
+  [ts.SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken, '>>>='],
+].map(([kind, text]) => [kind, { operator: text.replace(/=$/, ''), assigns: text.endsWith('='), unsigned: text.startsWith('>>>') }]));
 const MISSING_FLAG = 'a missing flag reads as false here, so this cannot tell missing from false; give the flag a default';
 const LISTEN_METHODS = new Set(['on', 'once', 'addListener', 'addEventListener']);
 // Calls that find a listener again by its identity.
@@ -129,18 +140,49 @@ function classValue(node, checker) {
   return symbol && symbol.flags & ts.SymbolFlags.Class && symbol.valueDeclaration ? symbol : null;
 }
 
+const TEXT_POSITIONS = new Set(['charAt', 'charCodeAt', 'codePointAt', 'substring', 'substr', 'slice']);
+
+// The symbol of what a constructor type makes.
+function madeBy(type) {
+  return type?.getConstructSignatures()[0]?.getReturnType().getSymbol() ?? null;
+}
+
 // What only the whole project can say: the interfaces its classes implement and the classes it passes as values.
 function factsOf(program) {
   if (projectFacts.has(program)) return projectFacts.get(program);
   const checker = program.getTypeChecker();
-  const facts = { implemented: new Set(), classValues: new Set(), keyed: new Set() };
+  const facts = { implemented: new Set(), classValues: new Set(), keyed: new Set(), dataShapes: [], structural: new Map(), partial: new Set() };
   const visit = (node) => {
+    // A named object type that holds only data, which an unnamed one of the same fields can go by.
+    const members = ts.isInterfaceDeclaration(node) && !node.heritageClauses ? node.members
+      : ts.isTypeAliasDeclaration(node) && ts.isTypeLiteralNode(node.type) ? node.type.members : null;
+    // `type X = typeof value` names the shape of that value.
+    const valueShape = ts.isTypeAliasDeclaration(node) && ts.isTypeQueryNode(node.type) && !node.typeParameters
+      && checker.getTypeFromTypeNode(node.type).getSymbol()?.name === '__object';
+    if (valueShape || (members?.length && !node.typeParameters
+      && members.every((m) => ts.isPropertySignature(m) && m.type && !ts.isFunctionTypeNode(m.type)))) {
+      facts.dataShapes.push({
+        name: node.name.text, file: node.getSourceFile(),
+        type: valueShape ? checker.getTypeFromTypeNode(node.type) : checker.getTypeAtLocation(node.name),
+        exported: !!node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword),
+      });
+    }
+    // A shape taken with fields left out, wherever that is.
+    if (ts.isTypeReferenceNode(node) && node.typeArguments?.length === 1 && node.typeName.getText() === 'Partial') {
+      facts.partial.add(checker.getTypeFromTypeNode(node.typeArguments[0]));
+    }
     if (ts.isHeritageClause(node) && node.token === ts.SyntaxKind.ImplementsKeyword) {
       for (const type of node.types) facts.implemented.add(aliased(checker, checker.getSymbolAtLocation(type.expression)));
     }
     if (ts.isIdentifier(node)) {
       const symbol = classValue(node, checker);
       if (symbol) facts.classValues.add(symbol);
+      // A class handed to a slot for classes of an interface implements it without saying so.
+      const made = symbol && ts.isExpression(node) ? madeBy(checker.getContextualType(node)) : null;
+      if (made && made !== symbol && made.declarations?.some(ts.isInterfaceDeclaration) && !facts.structural.has(symbol)) {
+        facts.implemented.add(made);
+        facts.structural.set(symbol, made);
+      }
     }
     // An object read by a key worked out at run time is a dictionary, wherever it is declared.
     if (ts.isElementAccessExpression(node) && !ts.isStringLiteralLike(node.argumentExpression)
@@ -173,7 +215,8 @@ function createProgram(fileNames) {
     lib: ['lib.esnext.d.ts', 'lib.dom.d.ts'],
     baseUrl: TOOLS_DIR,
     paths: { 'pixi.js': [PIXI_TYPES], 'pixi-filters': [FILTERS_TYPES], 'pixi-filters/*': [FILTERS_TYPES], '@pixi/sound': [SOUND_TYPES], '@pixi/ui': [UI_TYPES],
-      'typed-signals': [SIGNALS_TYPES], gsap: [GSAP_TYPES], 'gsap/*': [GSAP_TYPES] },
+      'typed-signals': [SIGNALS_TYPES], gsap: [GSAP_TYPES], 'gsap/CustomEase': [path.join(TOOLS_DIR, 'types/gsap-custom-ease.d.ts')],
+      'gsap/*': [GSAP_TYPES], '@esotericsoftware/spine-pixi-v8': [path.join(TOOLS_DIR, 'types/spine.d.ts')] },
     typeRoots: [path.join(TOOLS_DIR, 'node_modules/@types')],
     types: [],
   };
@@ -235,6 +278,7 @@ class Porter {
     this.deriving = new Set();
     // Type aliases a generated class took the name of.
     this.namedShapes = new Set();
+    this.projectShapes = new Map();
     this.importedNames = new Set();
     this.localImports = new Map();
     this.facts = factsOf(program);
@@ -284,6 +328,20 @@ class Porter {
     return `${indent}${name}!: ${type};`;
   }
 
+  // What a field starts as where its shape is `typeof` a constant: the constant's own value, when that is a plain one.
+  shapeStart(property) {
+    const decl = property.valueDeclaration ?? property.declarations?.[0];
+    if (!decl || !ts.isPropertyAssignment(decl) || !ts.isObjectLiteralExpression(decl.parent)) return null;
+    const holder = decl.parent.parent;
+    if (!ts.isVariableDeclaration(holder) || holder.initializer !== decl.parent) return null;
+    let init = decl.initializer;
+    while (ts.isAsExpression(init) || ts.isTypeAssertionExpression(init) || ts.isParenthesizedExpression(init)) init = init.expression;
+    const plain = ts.isNumericLiteral(init) || ts.isStringLiteralLike(init)
+      || init.kind === ts.SyntaxKind.TrueKeyword || init.kind === ts.SyntaxKind.FalseKeyword
+      || (ts.isPrefixUnaryExpression(init) && init.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(init.operand));
+    return plain ? { text: init.getText(), holder } : null;
+  }
+
   // A shape's field the checker has no type for takes its value's.
   shapeFieldType(property) {
     const value = property.valueDeclaration;
@@ -310,8 +368,26 @@ class Porter {
     return states.length > 0 && states.every(isAnimation) ? 'StateAnimations' : null;
   }
 
+  // The project's own name for an object type with exactly these fields, if it has one this file can import.
+  projectShape(type) {
+    if (this.projectShapes.has(type)) return this.projectShapes.get(type);
+    const fields = type.getProperties();
+    const optional = (property) => !!(property.flags & ts.SymbolFlags.Optional);
+    const found = this.facts.dataShapes.find((shape) => (shape.exported || shape.file === this.sf)
+      && shape.type.getProperties().length === fields.length
+      && fields.every((field) => { const other = shape.type.getProperty(field.name); return other && optional(other) === optional(field); })
+      && this.checker.isTypeAssignableTo(type, shape.type) && this.checker.isTypeAssignableTo(shape.type, type)) ?? null;
+    this.projectShapes.set(type, found);
+    return found;
+  }
+
   // The class standing in for an object literal's shape; `named` gives it a type alias's name.
   classForShape(type, hint, at, named = null) {
+    const project = named ? null : this.projectShape(type);
+    if (project) {
+      this.useLocal(project.name, project.file);
+      return project.name;
+    }
     const known = LIBRARY_SHAPES.get(type.getProperties().map((property) => property.name).sort().join(','))
       ?? this.stateAnimationsShape(type, at);
     if (known) {
@@ -321,12 +397,11 @@ class Porter {
     const fields = type.getProperties().map((property) => {
       const optional = !!(property.flags & ts.SymbolFlags.Optional);
       const declared = this.checker.getTypeOfSymbolAtLocation(property, at);
-      return {
-        name: property.name,
-        optional,
-        type: this.typeName(optional ? this.checker.getNonNullableType(declared) : declared, at, true, property.name)
-          ?? this.shapeFieldType(property),
-      };
+      const fieldType = this.typeName(optional ? this.checker.getNonNullableType(declared) : declared, at, true, property.name)
+        ?? this.shapeFieldType(property);
+      // Taken with fields left out, a number left out reads as missing.
+      const start = named ? this.shapeStart(property)?.text ?? (fieldType === 'f64' && this.facts.partial.has(type) ? 'NaN' : null) : null;
+      return { name: property.name, optional, type: fieldType, start };
     });
     if (fields.length === 0 || fields.some((field) => !field.type)) return null;
     if (!named && fields.map((field) => `${field.name}:${field.type}${field.optional ? '?' : ''}`).sort().join() === 'x:f64,y:f64') {
@@ -344,11 +419,12 @@ class Porter {
 
   // A shape with every field of a smaller one extends it, so it goes wherever the smaller one does.
   shapeCode(shape) {
-    const has = (other, field) => other.fields.some((f) => f.name === field.name && f.type === field.type && f.optional === field.optional);
+    const has = (other, field) => other.fields.some((f) => f.name === field.name && f.type === field.type && f.optional === field.optional
+      && f.start === field.start);
     const base = this.shapes.filter((other) => other !== shape && other.fields.length < shape.fields.length
       && other.fields.every((field) => has(shape, field))).sort((a, b) => b.fields.length - a.fields.length)[0];
     const lines = shape.fields.filter((field) => !base || !has(base, field))
-      .map((f) => (f.optional ? this.optionalFieldLine(f.name, f.type) : this.fieldLine(f.name, f.type)));
+      .map((f) => (f.start ? `    ${f.name}: ${f.type} = ${f.start};` : f.optional ? this.optionalFieldLine(f.name, f.type) : this.fieldLine(f.name, f.type)));
     return `${shape.exported ? 'export ' : ''}class ${shape.name}${base ? ` extends ${base.name}` : ''} {\n${lines.join('\n')}\n}`;
   }
 
@@ -455,6 +531,10 @@ class Porter {
       if (!written.has(symbol)) continue;
       if (this.entryVars.has(symbol)) this.fields.set(symbol, null);
       else this.boxed.add(symbol);
+      const param = symbol.valueDeclaration;
+      if (ts.isParameter(param) && !(param.parent.body && ts.isBlock(param.parent.body))) {
+        this.report(param, `a nested function writes to the parameter '${symbol.name}'; copy it to a variable first`, true);
+      }
     }
     // A loop counter that only ever steps by whole numbers stays an integer.
     const findCounters = (node) => {
@@ -545,11 +625,8 @@ class Porter {
         return name && nullable ? this.nullable(name) : name;
       }
       if (names.length !== 1 || names[0] === null) return null;
-      if (!nullable || names[0] === 'f64') return names[0];
-      if (names[0] === 'bool') {
-        if (register) this.useRive('rive/box', 'Box');
-        return 'Box<bool>?';
-      }
+      // A missing number is NaN and a missing flag is false.
+      if (!nullable || names[0] === 'f64' || names[0] === 'bool') return names[0];
       return this.nullable(names[0]);
     }
     if (checker.isArrayType(type)) {
@@ -673,6 +750,11 @@ class Porter {
 
   dictValue(type, at, register = true) {
     if (type.isUnion() || this.checker.isArrayType(type)) return null;
+    if (type.aliasSymbol?.name === 'Record' && type.aliasTypeArguments?.length === 2) {
+      const value = this.typeName(type.aliasTypeArguments[1], at, register);
+      if (value && register) this.usePixi('Dict');
+      if (value) return value;
+    }
     if (this.facts.keyed.has(type.getProperties()[0]?.declarations?.[0]?.parent)) {
       const kinds = new Set(type.getProperties().map((p) => this.typeName(this.checker.getTypeOfSymbolAtLocation(p, at), at, register)));
       const value = kinds.size === 1 ? [...kinds][0] : null;
@@ -898,15 +980,25 @@ class Porter {
       if (decl && ts.isVariableDeclaration(decl) && decl.initializer && ts.isArrayLiteralExpression(decl.initializer)) {
         return this.inferVariableType(decl) ?? this.inferArrayType(decl);
       }
+      if (decl && ts.isVariableDeclaration(decl) && decl.initializer) return this.expressionType(decl.initializer);
+      const loop = decl && ts.isVariableDeclaration(decl) ? decl.parent.parent : null;
+      if (loop && ts.isForOfStatement(loop)) return this.expressionType(loop.expression)?.match(/^Array<(.*)>$/)?.[1] ?? null;
     }
     if (ts.isElementAccessExpression(node)) return this.expressionType(node.expression)?.match(/^Array<(.*)>$/)?.[1] ?? null;
     if (ts.isArrayLiteralExpression(node) && node.elements.length > 0) {
-      const element = this.expressionType(node.elements[0]);
+      const first = node.elements[0];
+      if (ts.isSpreadElement(first)) return this.expressionType(first.expression);
+      const element = this.expressionType(first);
       return element ? `Array<${element}>` : null;
     }
-    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
-      const fn = this.functionOf(this.symbolOf(node.expression));
-      return fn && !fn.type ? this.returnedType(fn) : null;
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      if (ts.isPropertyAccessExpression(callee) && ['concat', 'slice', 'filter', 'reverse', 'sort'].includes(callee.name.text)) {
+        const owner = this.expressionType(callee.expression);
+        if (owner?.startsWith('Array<')) return owner;
+      }
+      const fn = this.checker.getResolvedSignature(node)?.declaration;
+      return fn && fn.body && !fn.type && this.isOwnFile(fn.getSourceFile()) ? this.returnedType(fn) : null;
     }
     if (ts.isPropertyAccessExpression(node)) {
       const owner = this.expressionType(node.expression);
@@ -944,10 +1036,12 @@ class Porter {
     const symbol = this.checker.getSymbolAtLocation(decl.name);
     if (this.expando.has(symbol)) return this.expando.get(symbol).name;
     const declared = this.checker.getTypeAtLocation(decl.name);
-    let name = this.typeName(declared, decl, true, decl.name.text);
+    let name = declared.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void) ? null
+      : this.typeName(declared, decl, true, decl.name.text);
     if (name) return name;
     const init = decl.initializer;
-    if (init && init.kind !== ts.SyntaxKind.NullKeyword) {
+    const startsNull = !init || init.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(init) && init.text === 'undefined');
+    if (!startsNull) {
       name = this.expressionType(init, decl.name.text);
       if (name) return name;
     }
@@ -963,7 +1057,6 @@ class Porter {
     visit(this.sf);
     if (candidates.length > 0) {
       name = candidates[0];
-      const startsNull = !decl.initializer || decl.initializer.kind === ts.SyntaxKind.NullKeyword;
       if (startsNull && !name.endsWith('?') && name !== 'f64' && name !== 'bool') name += '?';
       return name;
     }
@@ -1011,12 +1104,23 @@ class Porter {
         return `compact<${element}>(${this.emitNode(node)})`;
       }
     }
+    const narrowed = this.emitNarrowed(node);
+    if (narrowed) return narrowed;
+    if (this.isTextPosition(node)) return `<i32>(${this.emitNode(node)})`;
     if (this.isPointLookalike(node)) {
       this.usePixi('Point');
       const value = this.emitNode(node);
       return `new Point(${value}.x, ${value}.y)`;
     }
     return this.emitNode(node);
+  }
+
+  // A place in a string is an integer here.
+  isTextPosition(node) {
+    const call = node.parent;
+    return !!call && ts.isCallExpression(call) && call.arguments.includes(node) && ts.isPropertyAccessExpression(call.expression)
+      && TEXT_POSITIONS.has(call.expression.name.text) && this.isString(call.expression.expression)
+      && this.isNumber(node) && !this.isIntExpression(node);
   }
 
   // Where `null` or `undefined` stands for a missing number.
@@ -1028,7 +1132,15 @@ class Porter {
       || ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && !!parent.arguments?.includes(node));
     if (!stored) return false;
     const wanted = this.checker.getContextualType(node);
-    return !!wanted && wanted.isUnion() && !!(this.checker.getNonNullableType(wanted).flags & ts.TypeFlags.NumberLike);
+    if (wanted && wanted.isUnion() && this.checker.getNonNullableType(wanted).flags & ts.TypeFlags.NumberLike) return true;
+    if (ts.isReturnStatement(parent)) {
+      const fn = this.enclosingFunction(node);
+      return !!fn && !fn.type && !ts.isSourceFile(fn) && this.returnTypeOf(fn) === 'f64';
+    }
+    // A variable with no written type is a number if that is what the code stores in it.
+    const target = ts.isBinaryExpression(parent) ? parent.left : ts.isVariableDeclaration(parent) ? parent.name : null;
+    const decl = target && ts.isIdentifier(target) ? this.checker.getSymbolAtLocation(target)?.valueDeclaration : null;
+    return !!decl && ts.isVariableDeclaration(decl) && !decl.type && this.inferVariableType(decl) === 'f64';
   }
 
   hasGaps(arrayType) {
@@ -1059,6 +1171,29 @@ class Porter {
     if (!wanted || wanted.isUnion() || !given.isClass() || !given.getProperty('x') || !given.getProperty('y')) return false;
     if (!given.symbol.declarations?.every((d) => this.isOwnFile(d.getSourceFile()))) return false;
     return this.typeName(wanted, node, false) === 'Point' && !this.derivesFrom(given, 'Point') && !this.derivesFrom(given, 'ObservablePoint');
+  }
+
+  // A data object handed where a smaller data shape is wanted goes as a copy of the fields that shape has.
+  emitNarrowed(node) {
+    const parent = node.parent;
+    if (!parent || !(ts.isCallExpression(parent) || ts.isNewExpression(parent)) || !parent.arguments?.includes(node)) return null;
+    if (!this.isPureAccess(node)) return null;
+    const given = this.checker.getTypeAtLocation(node);
+    const wanted = this.checker.getContextualType(node);
+    if (!wanted || wanted === given || given.isUnion() || wanted.isUnion()) return null;
+    const isData = (type) => !!(type.flags & ts.TypeFlags.Object) && !type.isClass() && !this.checker.isArrayType(type)
+      && type.getProperties().length > 0 && !type.getCallSignatures().length
+      && type.getProperties().every((p) => p.declarations?.every((d) => this.isOwnFile(d.getSourceFile())
+        && (ts.isPropertySignature(d) || ts.isPropertyAssignment(d) || ts.isShorthandPropertyAssignment(d))));
+    const ownClass = given.isClass() && given.symbol.declarations?.every((d) => this.isOwnFile(d.getSourceFile()));
+    if (!(isData(given) || ownClass) || !isData(wanted)) return null;
+    const fields = wanted.getProperties();
+    if (fields.length >= given.getProperties().length || !fields.every((field) => given.getProperty(field.name))) return null;
+    const to = this.typeName(wanted, node) ?? wanted.aliasSymbol?.name ?? wanted.symbol?.name;
+    if (!to || to === 'Point') return null;
+    this.report(node, `'${node.getText(this.sf)}' is passed as a copy of the fields '${to}' has; writes to the copy are not seen here`);
+    const source = this.emitNode(node);
+    return `{ ${fields.map((field) => `${field.name}: ${source}.${field.name}`).join(', ')} }`;
   }
 
   // Where a number is compared or computed with, which a missing one cannot be here.
@@ -1143,7 +1278,7 @@ class Porter {
         if (this.enclosingFunction(node) && !ts.isSourceFile(this.enclosingFunction(node))) {
           this.report(node, 'a class declared inside a function must move to the top of the file', true);
         }
-        return this.withClassReference(node, this.emitChildren(node));
+        return this.withClassReference(node, this.withStructural(node, this.emitChildren(node)));
       default: return this.emitChildren(node);
     }
   }
@@ -1202,6 +1337,10 @@ class Porter {
         if (!field) continue;
         const access = `${this.emit(source.spread)}${source.nullable ? '?.' : '.'}${name}`;
         if (!source.nullable && !(field.flags & ts.SymbolFlags.Optional)) return access;
+        // A field left out of this source already holds what the defaults before it say.
+        const start = source.nullable ? null : this.shapeStart(field);
+        if (start && this.facts.dataShapes.some((shape) => shape.type === this.checker.getTypeAtLocation(start.holder.name))
+          && sources.slice(0, i).some((earlier) => earlier.spread && this.symbolOf(earlier.spread)?.valueDeclaration === start.holder)) return access;
         const rest = value(name, i - 1);
         const kind = this.typeName(this.checker.getNonNullableType(this.checker.getTypeOfSymbolAtLocation(field, node)), node, false);
         if (kind === 'f64') {
@@ -1239,7 +1378,8 @@ class Porter {
       return '';
     }
     if (!this.isBaseInterface(symbol)) return this.emitDataShape(node, node.members, !node.heritageClauses);
-    const exported = node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ? 'export ' : '';
+    // Exported whatever the source says: classes in other files may extend it without naming it.
+    const exported = 'export ';
     const base = node.heritageClauses?.[0]?.types[0];
     const members = node.members.map((m) => {
       const lead = this.slice(m.getFullStart(), m.getStart(this.sf));
@@ -1268,7 +1408,7 @@ class Porter {
     const extended = clauses.find((c) => c.token === ts.SyntaxKind.ExtendsKeyword);
     const symbolOf = (type) => aliased(this.checker, this.checker.getSymbolAtLocation(type.expression));
     const bases = implemented ? implemented.types.filter((type) => this.isBaseInterface(symbolOf(type))) : [];
-    if (bases.length === 0) return this.emitChildren(node);
+    if (bases.length === 0) return this.emitStructuralBase(node, extended) ?? this.emitChildren(node);
     const base = bases[0];
     const parent = symbolOf(base).declarations.find((d) => ts.isInterfaceDeclaration(d)).heritageClauses?.[0]?.types[0];
     const fits = !extended || (parent && aliased(this.checker, this.checker.getSymbolAtLocation(parent.expression)) === symbolOf(extended.types[0]));
@@ -1280,6 +1420,30 @@ class Porter {
     const others = implemented.types.filter((type) => type !== base).map((type) => this.emit(type));
     const name = this.typeName(this.checker.getTypeAtLocation(base), node) ?? this.emit(base);
     return `extends ${name}${others.length > 0 ? ` implements ${others.join(', ')}` : ''}`;
+  }
+
+  // A class used as an interface that became a base class, and that extends what the interface extends, extends it.
+  emitStructuralBase(node, extended) {
+    const used = this.facts.structural.get(this.checker.getSymbolAtLocation(node.parent.name));
+    if (node !== extended || !this.isBaseInterface(used)) return null;
+    const decl = used.declarations.find((d) => ts.isInterfaceDeclaration(d));
+    const parent = decl.heritageClauses?.[0]?.types[0];
+    const same = (type) => aliased(this.checker, this.checker.getSymbolAtLocation(type.expression));
+    if (!parent || same(parent) !== same(extended.types[0])) return null;
+    this.useLocal(used.name, decl.getSourceFile());
+    return `extends ${used.name}`;
+  }
+
+  // A class handed over as an interface's class says it implements that interface.
+  withStructural(node, code) {
+    const used = node.name && this.facts.structural.get(this.checker.getSymbolAtLocation(node.name));
+    const decl = used?.declarations.find((d) => ts.isInterfaceDeclaration(d));
+    if (!decl || !this.isOwnFile(decl.getSourceFile()) || this.isBaseInterface(used)) return code;
+    const open = code.indexOf('{');
+    const header = code.slice(0, open).trimEnd();
+    if (new RegExp(`\\b${used.name}\\b`).test(header)) return code;
+    this.useLocal(used.name, decl.getSourceFile());
+    return `${header}${/\bimplements\b/.test(header) ? ',' : ' implements'} ${used.name} ${code.slice(open)}`;
   }
 
   // A class the code passes around gets a value standing for it, and says which one it is as `constructor` does.
@@ -1307,7 +1471,13 @@ class Porter {
 
   emitReturn(node) {
     const fn = this.enclosingFunction(node);
-    if (!this.loopBodies.has(fn)) return this.emitChildren(node);
+    if (!this.loopBodies.has(fn)) {
+      const value = node.expression;
+      const made = value && this.emitMadePromise(value);
+      if (made) return made;
+      if (value && this.checker.getTypeAtLocation(value).flags & ts.TypeFlags.Void) return `{ ${this.emit(value)}; return; }`;
+      return this.emitChildren(node);
+    }
     for (let current = node.parent; current !== fn; current = current.parent) {
       if (ts.isIterationStatement(current, false) || ts.isSwitchStatement(current)) {
         this.report(node, 'this return left a callback that is now a loop body; restructure the inner loop', true);
@@ -1315,6 +1485,35 @@ class Porter {
       }
     }
     return node.expression ? `{ ${this.emit(node.expression)}; continue; }` : 'continue;';
+  }
+
+  // `return new Promise((resolve) => ...)`: the promise is made first and the function's body runs against it.
+  emitMadePromise(node) {
+    if (!ts.isNewExpression(node) || !ts.isIdentifier(node.expression) || node.expression.text !== 'Promise') return null;
+    const run = node.arguments?.[0];
+    if (!run || !ts.isArrowFunction(run) || !run.parameters.length || !run.parameters.every((p) => ts.isIdentifier(p.name))) return null;
+    const type = this.typeName(this.checker.getTypeAtLocation(node), node);
+    const value = type?.match(/^Promise<(.+)>$/)?.[1];
+    if (!value) return null;
+    if (run.parameters.length > 1) this.report(node, 'a promise cannot be rejected here; the reject function does nothing');
+    const resolve = run.parameters[0].name.text;
+    const lines = [`const made_ = new ${type}();`,
+      value === 'void' ? `const ${resolve} = (): void => made_.resolve();` : `const ${resolve} = (value: ${value}): void => made_.resolve(value);`];
+    if (run.parameters.length > 1) lines.push(`const ${run.parameters[1].name.text} = (): void => {};`);
+    if (ts.isBlock(run.body)) lines.push(...run.body.statements.map((statement) => this.emit(statement)));
+    else lines.push(`${this.emit(run.body)};`);
+    return `{ ${lines.join(' ')} return made_; }`;
+  }
+
+  // `[a, b] = [b, a]`: every value is read before any is stored.
+  emitSwap(node) {
+    if (!ts.isBinaryExpression(node) || node.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return null;
+    const { left, right } = node;
+    if (!ts.isArrayLiteralExpression(left) || !ts.isArrayLiteralExpression(right) || left.elements.length !== right.elements.length) return null;
+    if (![...left.elements, ...right.elements].every((element) => this.isPureAccess(element))) return null;
+    const reads = right.elements.map((element, index) => `const swap${index}_ = ${this.emit(element)};`);
+    const writes = left.elements.map((element, index) => `${this.emit(element)} = swap${index}_;`);
+    return `{ ${[...reads, ...writes].join(' ')} }`;
   }
 
   // A tween is awaited through the promise of its end.
@@ -1335,11 +1534,7 @@ class Porter {
       this.report(node, `a union type has no AnimaScript equivalent; took '${names[0]}', pick one type or a base class`, true);
       return names[0];
     }
-    if (!nullable || names[0] === 'f64') return names[0];
-    if (names[0] === 'bool') {
-      this.useRive('rive/box', 'Box');
-      return 'Box<bool>?';
-    }
+    if (!nullable || names[0] === 'f64' || names[0] === 'bool') return names[0];
     return this.nullable(names[0]);
   }
 
@@ -1363,6 +1558,16 @@ class Porter {
   }
 
   parameterText(node) {
+    const text = this.plainParameterText(node);
+    // A parameter a nested function writes to arrives under another name and is boxed in the body.
+    return this.isBoxedParameter(node) ? text.replace(new RegExp(`\\b${node.name.text}\\b`), `${node.name.text}_`) : text;
+  }
+
+  isBoxedParameter(node) {
+    return ts.isIdentifier(node.name) && this.boxed.has(this.checker.getSymbolAtLocation(node.name));
+  }
+
+  plainParameterText(node) {
     if (ts.isIdentifier(node.name) && node.dotDotDotToken && node.type) return `${node.name.text}: ${this.emit(node.type)}`;
     if (!ts.isIdentifier(node.name) || node.dotDotDotToken || (node.type && !node.questionToken)) {
       return this.emitChildren(node);
@@ -1412,21 +1617,23 @@ class Porter {
 
   // The parameters a method leaves out of the one it overrides, which AnimaScript wants written.
   overriddenParameters(node) {
-    for (const clause of (ts.isClassLike(node.parent) && node.parent.heritageClauses) || []) {
-      for (const base of clause.types) {
-        const member = this.checker.getTypeAtLocation(base).getProperty(node.name.text);
-        const decl = member?.declarations?.[0];
-        if (!decl || !this.isOwnFile(decl.getSourceFile())) continue;
-        const signature = this.checker.getNonNullableType(this.checker.getTypeOfSymbolAtLocation(member, node)).getCallSignatures()[0];
-        const missing = signature?.parameters.slice(node.parameters.length) ?? [];
-        const out = missing.map((p) => {
-          const type = this.typeName(this.checker.getNonNullableType(this.checker.getTypeOfSymbolAtLocation(p, node)), node);
-          if (!type) return null;
-          const optional = p.valueDeclaration && ts.isParameter(p.valueDeclaration) && p.valueDeclaration.questionToken;
-          return optional ? this.optionalFieldLine(`_${p.name}`, type, '').slice(0, -1) : `_${p.name}: ${type}`;
-        });
-        if (!out.includes(null)) return out;
-      }
+    if (!ts.isClassLike(node.parent)) return [];
+    const stated = (node.parent.heritageClauses ?? []).flatMap((clause) => clause.types.map((base) => this.checker.getTypeAtLocation(base)));
+    // An interface the class stands for without saying so counts as well.
+    const structural = node.parent.name && this.facts.structural.get(this.checker.getSymbolAtLocation(node.parent.name));
+    for (const base of structural ? [...stated, this.checker.getDeclaredTypeOfSymbol(structural)] : stated) {
+      const member = base.getProperty(node.name.text);
+      const decl = member?.declarations?.[0];
+      if (!decl || !this.isOwnFile(decl.getSourceFile())) continue;
+      const signature = this.checker.getNonNullableType(this.checker.getTypeOfSymbolAtLocation(member, node)).getCallSignatures()[0];
+      const missing = signature?.parameters.slice(node.parameters.length) ?? [];
+      const out = missing.map((p) => {
+        const type = this.typeName(this.checker.getNonNullableType(this.checker.getTypeOfSymbolAtLocation(p, node)), node);
+        if (!type) return null;
+        const optional = p.valueDeclaration && ts.isParameter(p.valueDeclaration) && p.valueDeclaration.questionToken;
+        return optional ? this.optionalFieldLine(`_${p.name}`, type, '').slice(0, -1) : `_${p.name}: ${type}`;
+      });
+      if (!out.includes(null)) return out;
     }
     return [];
   }
@@ -1490,7 +1697,12 @@ class Porter {
         return name;
       }
       this.useLocal(`${name}Class`, passed.valueDeclaration.getSourceFile());
-      return `${name}Class`;
+      // A slot for a base type's classes takes this one widened to it.
+      const made = madeBy(this.checker.getContextualType(node));
+      const home = made && made !== passed ? made.declarations?.find((d) => this.isOwnFile(d.getSourceFile())) : null;
+      if (!home) return `${name}Class`;
+      this.useLocal(made.name, home.getSourceFile());
+      return `${name}Class.widen<${made.name}>()`;
     }
     if (symbol && this.boxed.has(symbol)) return `${name}.value`;
     if (symbol && this.methodOf.has(symbol)) return this.emitMethodUse(node, symbol);
@@ -1598,9 +1810,12 @@ class Porter {
     }
     const exported = node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ? 'export ' : '';
     const indent = this.indentOf(node) + ' '.repeat(this.unit);
+    const partial = this.facts.partial.has(this.checker.getTypeAtLocation(node.name));
     const lines = members.map((m) => {
       const type = this.emit(m.type);
-      return m.questionToken ? this.optionalFieldLine(m.name.text, type, indent) : this.fieldLine(m.name.text, type, indent);
+      // Taken with fields left out, a number left out reads as missing.
+      const missing = m.questionToken || (partial && type === 'f64');
+      return missing ? this.optionalFieldLine(m.name.text, type, indent) : this.fieldLine(m.name.text, type, indent);
     });
     return `${exported}class ${name} {\n${lines.join('\n')}\n${this.indentOf(node)}}`;
   }
@@ -1623,6 +1838,9 @@ class Porter {
     while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
     if (this.filtersGaps(inner)) return this.emit(inner);
     const given = this.checker.getTypeAtLocation(inner);
+    // Text cast to a narrower kind of text is the same text, and a missing one stays missing where a cast would trap.
+    const isText = (t) => !!(t.flags & ts.TypeFlags.StringLike) || (t.isUnion() && t.types.every((member) => member.flags & ts.TypeFlags.StringLike));
+    if (isText(this.checker.getTypeFromTypeNode(type)) && isText(this.checker.getNonNullableType(given))) return this.emit(node.expression);
     if (ts.isArrayTypeNode(type) && this.checker.isArrayType(given)) {
       const wanted = this.checker.getTypeFromTypeNode(type.elementType);
       if (this.hasGaps(given) && wanted === this.checker.getNonNullableType(wanted)) {
@@ -1873,9 +2091,13 @@ class Porter {
         const contextual = this.checker.getContextualType(node);
         const options = contextual?.isUnion() ? contextual.types : contextual ? [contextual] : [];
         const name = options.map((t) => this.typeName(t, node, false)).find((n) => n && libExports().has(n));
+        const shape = name ? null : options.map((t) => this.facts.dataShapes.find((known) => known.type === t)).find(Boolean);
         if (name) {
           this.usePixi(name);
           found = name;
+        } else if (shape && (shape.exported || shape.file === this.sf)) {
+          this.useLocal(shape.name, shape.file);
+          found = shape.name;
         } else if (ts.isCallExpression(node.parent) && !this.usageSeen.has(symbol)) {
           // Passed on to a loosely typed parameter, it is what that parameter turns out to be.
           const param = this.checker.getResolvedSignature(node.parent)?.declaration?.parameters?.[node.parent.arguments.indexOf(node)];
@@ -1912,8 +2134,7 @@ class Porter {
         && this.symbolOf(node.expression.expression) === symbol && node.arguments.length > 0) {
         const pushed = node.arguments[0];
         const added = ts.isIdentifier(pushed) ? this.expando.get(this.symbolOf(pushed)) : null;
-        const element = added?.name
-          ?? this.typeName(this.checker.getTypeAtLocation(pushed), node, true, decl.name.text.replace(/s$/, ''));
+        const element = added?.name ?? this.expressionType(pushed, decl.name.text.replace(/s$/, ''));
         if (element) found = `Array<${element}>`;
       }
       ts.forEachChild(node, visit);
@@ -2033,7 +2254,13 @@ class Porter {
 
   // A number where text is wanted, printed as JavaScript prints it.
   asText(node) {
+    const type = this.checker.getNonNullableType(this.checker.getTypeAtLocation(node));
+    // JavaScript prints an object with no toString of its own this way.
+    if (type.flags & ts.TypeFlags.Object && !this.checker.isArrayType(type) && !type.getCallSignatures().length
+      && type.getProperty('toString')?.declarations?.every((d) => !this.isOwnFile(d.getSourceFile())) !== false
+      && type.getSymbol()?.declarations?.every((d) => this.isOwnFile(d.getSourceFile()))) return "'[object Object]'";
     const emitted = this.emit(node);
+    if (type.flags & ts.TypeFlags.BooleanLike) return `(${emitted} ? 'true' : 'false')`;
     if (!this.isNumber(node)) return emitted;
     this.usePixi('str');
     return `str(${emitted})`;
@@ -2049,6 +2276,8 @@ class Porter {
     if (kind === ts.SyntaxKind.PlusEqualsToken && this.isString(node.left)) {
       return between(this.emit(node.left), this.asText(node.right));
     }
+    const put = kind === ts.SyntaxKind.EqualsToken ? this.emitPut(node) : null;
+    if (put) return put;
     // Two whole numbers divide as integers in AnimaScript, never in JavaScript.
     if (kind === ts.SyntaxKind.SlashToken && this.isIntExpression(node.left) && this.isIntExpression(node.right)) {
       return between(`<f64>${this.parenthesized(node.left)}`, this.emit(node.right));
@@ -2147,6 +2376,13 @@ class Porter {
     if (kind === ts.SyntaxKind.BarToken && this.isIntegerLiteral(node.right) && node.right.text === '0') {
       return `<f64><i32>${this.parenthesized(node.left)}`;
     }
+    const bits = BITWISE.get(kind);
+    if (bits && this.isNumber(node.left) && this.isNumber(node.right)) {
+      this.usePixi('int32');
+      const side = (operand) => `${bits.unsigned ? '<u32>' : ''}int32(${this.emit(operand)})`;
+      const value = `<f64>(${side(node.left)} ${bits.operator} ${side(node.right)})`;
+      return bits.assigns ? `${this.emit(node.left)} = ${value}` : value;
+    }
     return this.emitChildren(node);
   }
 
@@ -2210,7 +2446,15 @@ class Porter {
       if (declared?.questionToken && ts.isInterfaceDeclaration(declared.parent)
         && this.isBaseInterface(this.checker.getSymbolAtLocation(declared.parent.name))) return 'true';
     }
-    if (reads && node.expression.kind === ts.SyntaxKind.ThisKeyword && this.isOwnMethod(node)) {
+    if (reads && ts.isIdentifier(node.expression) && node.expression.text === 'Math') {
+      // A Math function is not a value here, so one handed over becomes a function that calls it.
+      const signature = this.checker.getTypeAtLocation(node).getCallSignatures()[0];
+      if (signature && !signature.parameters.some((p) => p.valueDeclaration?.dotDotDotToken)) {
+        const names = signature.parameters.map((p) => p.name);
+        return `(${names.map((name) => `${name}: f64`).join(', ')}): f64 => Math.${node.name.text}(${names.join(', ')})`;
+      }
+    }
+    if (reads && node.expression.kind === ts.SyntaxKind.ThisKeyword && (this.isOwnMethod(node) || this.takesFewer(node))) {
       const value = this.emitMethodValue(node, [], node);
       if (value) return value;
     }
@@ -2258,12 +2502,16 @@ class Porter {
   emitElementAccess(node) {
     const object = this.emit(node.expression);
     const argument = node.argumentExpression;
-    let index = this.emit(argument);
+    // A dictionary's keys are text, as a JavaScript object's are.
+    let index = this.isNumber(argument) && this.dictType(node.expression) ? this.asText(argument) : this.emit(argument);
     // A spritesheet's frames and a multi asset load are Maps by name here.
     const named = ts.isPropertyAccessExpression(node.expression)
       && ['textures', 'animations', 'frames'].includes(node.expression.name.text);
     if (this.isString(argument) && (named || this.isAssetMap(node.expression))) return `${object}.get(${index})`;
     const objectType = this.checker.getTypeAtLocation(node.expression);
+    // A member reached by its name in brackets, usually to step past `private`.
+    if (ts.isStringLiteral(argument) && /^[A-Za-z_$][\w$]*$/.test(argument.text) && !this.dictType(node.expression)
+      && !this.checker.isArrayType(objectType) && objectType.getProperty(argument.text)) return `${object}.${argument.text}`;
     const arrayLike = this.checker.isArrayType(objectType)
       || (!!(objectType.flags & ts.TypeFlags.Any) && !!this.expressionType(node.expression)?.startsWith('Array<'))
       || (objectType.isUnion() && objectType.types.some((member) => this.checker.isArrayType(member)));
@@ -2296,6 +2544,36 @@ class Porter {
     if (name === 'f64') return 'numberAt';
     if (name === 'string') return 'textAt';
     return name && name !== 'bool' && this.isNullTested(node) ? 'at' : null;
+  }
+
+  // A store that may land at a list's end, where JavaScript grows the list and AnimaScript traps.
+  emitPut(node) {
+    const target = node.left;
+    if (!ts.isElementAccessExpression(target) || !ts.isExpressionStatement(node.parent)) return null;
+    const listType = this.checker.getTypeAtLocation(target.expression);
+    if (!this.checker.isArrayType(listType) || !this.isNumber(target.argumentExpression) || this.indexInRange(target)) return null;
+    const element = this.checker.getTypeArguments(listType)[0];
+    if (!element || element.flags & ts.TypeFlags.Any) return null;
+    const helper = this.typeName(element, node, false) === 'f64' ? 'putNumber' : 'put';
+    this.usePixi(helper);
+    return `${helper}(${this.emit(target.expression)}, ${this.emit(target.argumentExpression)}, ${this.emit(node.right)})`;
+  }
+
+  // `pop` and `shift` answer undefined for an empty list in JavaScript and trap here. Where the code
+  // tests what it got, or the list holds numbers, a helper answers null or NaN instead.
+  emitTaken(node) {
+    const callee = node.expression;
+    if (!ts.isPropertyAccessExpression(callee) || node.arguments.length || !['pop', 'shift'].includes(callee.name.text)) return null;
+    const listType = this.checker.getTypeAtLocation(callee.expression);
+    if (!this.checker.isArrayType(listType) || ts.isExpressionStatement(node.parent)) return null;
+    const element = this.checker.getTypeArguments(listType)[0];
+    if (!element || element.flags & (ts.TypeFlags.Any | ts.TypeFlags.EnumLike)) return null;
+    const name = this.typeName(element, node, false);
+    const helper = name === 'f64' ? `${callee.name.text}Number`
+      : name && name !== 'bool' && name !== 'string' && this.isNullTested(node) ? `${callee.name.text}From` : null;
+    if (!helper) return null;
+    this.usePixi(helper);
+    return `${helper}(${this.emit(callee.expression)})`;
   }
 
   // An index a loop over the same list keeps inside it.
@@ -2600,12 +2878,17 @@ class Porter {
       if (this.isNumber(value)) return this.emit(value);
       if (this.isString(value)) return `parseFloat(${this.emit(value)})`;
     }
+    if (ts.isIdentifier(callee) && callee.text === 'String' && node.arguments.length === 1
+      && (this.isNumber(node.arguments[0]) || this.isString(node.arguments[0]))) return this.asText(node.arguments[0]);
+    if (ts.isIdentifier(callee) && callee.text === 'Boolean' && node.arguments.length === 1) return `(${this.truthy(node.arguments[0])})`;
     if (callee.getText(this.sf) === 'Object.assign' && node.arguments.length === 2) {
       const assigned = this.emitObjectAssign(node);
       if (assigned !== null) return assigned;
       this.following.length = 0;
     }
     if (this.isGsapCall(node)) return this.emitGsapCall(node);
+    const taken = this.emitTaken(node);
+    if (taken) return taken;
     if (ts.isPropertyAccessExpression(callee) && callee.expression.getText(this.sf) === 'console' && node.arguments.length > 1) {
       // One line of text, the parts a space apart as the console prints them.
       const parts = node.arguments.map((a) => (ts.isStringLiteralLike(a) ? a.text.replace(/[`\\$]/g, '\\$&') : `\${${this.asText(a)}}`));
@@ -2656,6 +2939,10 @@ class Porter {
       const ticked = ['add', 'addOnce', 'remove'].includes(method) && node.arguments.length > 1
         && this.checker.getTypeAtLocation(callee.expression).getSymbol()?.name === 'Ticker' && this.emitTickerMethod(node);
       if (ticked) return ticked;
+      if (method === 'imul' && callee.expression.getText(this.sf) === 'Math' && node.arguments.length === 2) {
+        this.usePixi('imul');
+        return `imul(${this.emit(node.arguments[0])}, ${this.emit(node.arguments[1])})`;
+      }
       if (method === 'toFixed' && this.isNumber(callee.expression)) {
         this.useRive('rive/format', 'formatFixed');
         const digits = node.arguments.length ? this.emit(node.arguments[0]) : '0';
@@ -2765,6 +3052,19 @@ class Porter {
     if (method === 'remove') return `${ticker}.removeMethod(${key})`;
     const value = this.emitMethodValue(fn, [], fn);
     return value && `${ticker}.addMethod(${key}, ${value}${method === 'addOnce' ? ', true' : ''})`;
+  }
+
+  // A function held in a field and passed where the slot hands over more than it takes.
+  takesFewer(access) {
+    const call = access.parent;
+    if (!ts.isCallExpression(call) || !call.arguments.includes(access)) return false;
+    const own = this.checker.getTypeAtLocation(access).getCallSignatures()[0];
+    const slot = this.checker.getContextualType(access)?.getCallSignatures()[0];
+    if (!own || !slot || slot.parameters.length <= own.parameters.length) return false;
+    if (ts.isPropertyAccessExpression(call.expression) && /^(off|remove\w*)$/.test(call.expression.name.text)) {
+      this.report(access, `'${access.name.text}' is wrapped in a new function here, so this does not find the one that was added`, true);
+    }
+    return true;
   }
 
   isOwnMethod(access) {
@@ -2956,6 +3256,12 @@ class Porter {
     return values.slice(0, last + 1).join(', ');
   }
 
+  isListCallback(fn) {
+    const call = fn.parent;
+    return ts.isCallExpression(call) && call.arguments[0] === fn && ts.isPropertyAccessExpression(call.expression)
+      && this.checker.isArrayType(this.checker.getTypeAtLocation(call.expression.expression));
+  }
+
   // Parameters with the types AnimaScript needs written out.
   emitParameters(fn, { contextual }) {
     const signature = this.checker.getSignatureFromDeclaration(fn);
@@ -2969,11 +3275,16 @@ class Porter {
         parts.push(param.getText(this.sf));
         return;
       }
-      const name = ts.isIdentifier(param.name) ? param.name.text : this.unpackedName(fn, param);
+      const name = !ts.isIdentifier(param.name) ? this.unpackedName(fn, param) : this.isBoxedParameter(param) ? `${param.name.text}_` : param.name.text;
       const init = param.initializer ? ` = ${this.emit(param.initializer)}` : '';
       const used = ts.isIdentifier(param.name) && this.isLooseObject(param) ? this.usageType(this.checker.getSymbolAtLocation(param.name)) : null;
       if (used) {
         parts.push(`${name}: ${used}${init}`);
+        return;
+      }
+      // A list hands its callback the index as an integer, whatever the callback wrote.
+      if (contextual && index === 1 && !init && param.type?.kind === ts.SyntaxKind.NumberKeyword && this.isListCallback(fn)) {
+        parts.push(name);
         return;
       }
       if (param.type && param.type.kind !== ts.SyntaxKind.AnyKeyword) {
@@ -3037,7 +3348,7 @@ class Porter {
     const type = signature ? this.checker.getReturnTypeOfSignature(signature) : null;
     const name = type ? this.typeName(type, fn) : null;
     if (name) return name;
-    const returned = type && type.flags & ts.TypeFlags.Any ? this.returnedType(fn) : null;
+    const returned = type && !(type.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined)) ? this.returnedType(fn) : null;
     if (returned) return returned;
     if (type && !(type.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined))) {
       this.report(fn, 'could not infer the return type; annotate it', true);
@@ -3134,6 +3445,8 @@ class Porter {
 
   emitExpressionStatement(node) {
     const expression = node.expression;
+    const swap = this.emitSwap(expression);
+    if (swap) return swap;
     if (ts.isBinaryExpression(expression) && [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken].includes(expression.operatorToken.kind)) {
       const test = this.truthy(expression.left);
       const negated = expression.operatorToken.kind === ts.SyntaxKind.BarBarToken ? `!(${test})` : test;
@@ -3628,6 +3941,11 @@ class Porter {
     const lines = [];
     for (const param of fn.parameters) {
       if (!ts.isIdentifier(param.name)) this.unpack(param.name, this.unpackedName(fn, param), lines);
+      else if (this.isBoxedParameter(param)) {
+        const type = this.typeName(this.checker.getTypeAtLocation(param), param);
+        this.useRive('rive/box', 'Box');
+        lines.push(`const ${param.name.text} = new Box<${type}>(${param.name.text}_);`);
+      }
     }
     return lines;
   }
@@ -3651,7 +3969,9 @@ class Porter {
       if (!ts.isImportDeclaration(statement)) continue;
       const module = statement.moduleSpecifier.text;
       const bindings = statement.importClause?.namedBindings;
-      if (module === 'pixi.js' || module.startsWith('pixi-filters') || module.startsWith('@pixi/')) {
+      const spine = module.startsWith('@esotericsoftware/spine-pixi');
+      if (spine) this.report(statement, 'Spine has no port; what is imported here is a stand-in that draws nothing', true);
+      if (module === 'pixi.js' || module.startsWith('pixi-filters') || module.startsWith('@pixi/') || spine) {
         if (bindings && ts.isNamedImports(bindings)) {
           for (const element of bindings.elements) {
             const name = (element.propertyName ?? element.name).text;
@@ -3676,6 +3996,7 @@ class Porter {
       } else if (module === 'gsap' || module.startsWith('gsap/')) {
         // Plugins are built in, so only gsap itself is imported.
         if (module === 'gsap') this.pixiImports.add('gsap');
+        if (module === 'gsap/CustomEase') this.pixiImports.add('CustomEase');
       } else if (module === 'typed-signals') {
         // Signal itself is imported as the arity class each use of it becomes.
         for (const element of bindings?.elements ?? []) {
@@ -3915,7 +4236,7 @@ function portProject(sourceDir, outDir, flags) {
       '',
     ].join('\n'));
   }
-  console.error(`${files.length} files ported to ${outDir}: ${fatal} to finish by hand, ${checks} to check`);
+  console.error(`${files.length} files ported to ${outDir}: ${fatal} places to finish by hand, ${checks} to check`);
 }
 
 function main() {

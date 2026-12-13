@@ -54,8 +54,8 @@ export const EDITS = {
     "game/systems/PauseSystem.as": [
         ["import { PauseOverlay } from '../../screens/overlays/PauseOverlay';", "import { PauseData } from '../../screens/overlays/PauseOverlay';"],
         ["            callback: (state: string): Promise<void> => this._pauseCallback(state),\n        });", "            callback: (state: string): void => { this._pauseCallback(state); },\n        } as PauseData);"],
-        ["        document.addEventListener('visibilitychange', this._visibilityPauseBound);\n", ""],
-        ["        document.removeEventListener('visibilitychange', this._visibilityPauseBound);\n", ""],
+        ["        document.addEventListener('visibilitychange', (_ev) => this._visibilityPauseBound());\n", ""],
+        ["        document.removeEventListener('visibilitychange', (_ev) => this._visibilityPauseBound());\n", ""],
     ],
     // The decor list holds two unrelated classes, which get a base class; the game never says this class is a System.
     "game/systems/SpaceDecorSystem.as": [
@@ -70,11 +70,6 @@ export const EDITS = {
     // The game hands the pool the class where it means the toaster, which TypeScript's `any` lets through.
     "game/systems/HudSystem.as": [
         ["pool.return(PointToasterClass);", "pool.return(toaster);"],
-    ],
-    // Another class TypeScript takes for a screen by shape alone.
-    "screens/LoadScreen.as": [
-        ["export class LoadScreen extends Container implements Constructed {", "export class LoadScreen extends AppScreen implements Constructed {"],
-        ["import { i18n } from '../utils/i18n';", "import { i18n } from '../utils/i18n';\nimport { AppScreen } from '../navigation';"],
     ],
     "main.as": [
         ["await Assets.loadBundle(TitleScreen.assetBundles);", ""],

@@ -68,6 +68,7 @@ export interface Gsap {
   quickTo(target: any, name: string, vars?: TweenVars): (value: number) => void;
   delayedCall(delay: number, callback: () => void): Tween;
   killTweensOf(targets: any): void;
+  getTweensOf(targets: any): Animation[];
   defaults(vars: TweenVars): void;
   registerPlugin(...plugins: any[]): void;
 }

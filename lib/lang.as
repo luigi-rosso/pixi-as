@@ -34,6 +34,16 @@ export function orElse(value: f64, fallback: f64): f64 {
     return isNaN(value) ? fallback : value;
 }
 
+// A number as the 32 bit integer JavaScript's bitwise operators work on.
+export function int32(value: f64): i32 {
+    return <i32><i64>value;
+}
+
+// Math.imul.
+export function imul(a: f64, b: f64): f64 {
+    return <f64><i32>(<i64>int32(a) * <i64>int32(b));
+}
+
 // `a === b` for numbers that may both be missing.
 export function sameNumber(a: f64, b: f64): bool {
     return a == b || (isNaN(a) && isNaN(b));
@@ -46,20 +56,53 @@ export function find<T>(items: Array<T>, test: (item: T) => bool): T? {
     return null;
 }
 
-// The item at an index, or null past either end as JavaScript answers undefined.
-export function at<T>(items: Array<T>, index: f64): T? {
+// The item at an index, or null past either end as JavaScript answers undefined. A missing list reads the same,
+// as `list?.[index]` does.
+export function at<T>(items: Array<T>?, index: f64): T? {
     let i = <i32>index;
-    return i >= 0 && i < items.length ? items[i] : null;
+    return items != null && i >= 0 && i < items!.length ? items![i] : null;
 }
 
-export function numberAt(items: Array<f64>, index: f64): f64 {
+export function numberAt(items: Array<f64>?, index: f64): f64 {
     let i = <i32>index;
-    return i >= 0 && i < items.length ? items[i] : NaN;
+    return items != null && i >= 0 && i < items!.length ? items![i] : NaN;
 }
 
-export function textAt(items: Array<string>, index: f64): string {
+export function textAt(items: Array<string>?, index: f64): string {
     let i = <i32>index;
-    return i >= 0 && i < items.length ? items[i] : "";
+    return items != null && i >= 0 && i < items!.length ? items![i] : "";
+}
+
+// A store at a list's end adds to it, as it does in JavaScript, where a plain store traps here.
+export function put<T>(items: Array<T>, index: f64, value: T): void {
+    let i = <i32>index;
+    if (i == items.length) items.push(value);
+    else items[i] = value;
+}
+
+// A number stored past the end leaves missing numbers before it.
+export function putNumber(items: Array<f64>, index: f64, value: f64): void {
+    let i = <i32>index;
+    while (items.length < i) items.push(NaN);
+    if (i == items.length) items.push(value);
+    else items[i] = value;
+}
+
+// pop and shift for a list that may be empty, which answer undefined in JavaScript and trap here.
+export function popFrom<T>(items: Array<T>): T? {
+    return items.length > 0 ? items.pop() : null;
+}
+
+export function shiftFrom<T>(items: Array<T>): T? {
+    return items.length > 0 ? items.shift() : null;
+}
+
+export function popNumber(items: Array<f64>): f64 {
+    return items.length > 0 ? items.pop() : NaN;
+}
+
+export function shiftNumber(items: Array<f64>): f64 {
+    return items.length > 0 ? items.shift() : NaN;
 }
 
 // A list without its gaps.
@@ -98,6 +141,13 @@ export class ClassBase {
 // A class passed around as a value: its name and a way to make one.
 export class Class<T> extends ClassBase {
     create: () => T;
+    private wider: ClassBase? = null;
+
+    // This class as one of a base type's classes, the same value each time.
+    widen<B>(): Class<B> {
+        if (this.wider == null) this.wider = new Class<B>(this.name, (): B => changetype<B>(this.create()));
+        return changetype<Class<B>>(this.wider!);
+    }
 
     constructor(name: string, create: () => T) {
         super(name);

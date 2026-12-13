@@ -13,6 +13,7 @@ const EASE_BACK = 5;
 const EASE_ELASTIC = 6;
 const EASE_BOUNCE = 7;
 const EASE_STEPS = 8;
+const EASE_CUSTOM = 9;
 
 const MODE_IN = 0;
 const MODE_OUT = 1;
@@ -23,13 +24,30 @@ class Ease {
     mode: i32 = MODE_OUT;
     a: f64 = NaN;
     b: f64 = NaN;
+    // A custom ease's curve as points, x rising from 0 to 1.
+    xs: Array<f64> = [];
+    ys: Array<f64> = [];
 
     at(p: f64): f64 {
         if (this.family == EASE_NONE || p <= 0 || p >= 1) return p <= 0 ? 0 : p >= 1 ? 1 : p;
+        if (this.family == EASE_CUSTOM) return this.sample(p);
         if (this.family == EASE_STEPS) return Math.min(1, Math.floor(p * this.a + 1e-9) / this.a);
         if (this.mode == MODE_IN) return this.easeIn(p);
         if (this.mode == MODE_OUT) return 1 - this.easeIn(1 - p);
         return p < 0.5 ? this.easeIn(p * 2) / 2 : 1 - this.easeIn((1 - p) * 2) / 2;
+    }
+
+    private sample(p: f64): f64 {
+        let low = 0;
+        let high = this.xs.length - 1;
+        while (high - low > 1) {
+            let middle = (low + high) >> 1;
+            if (this.xs[middle] <= p) low = middle;
+            else high = middle;
+        }
+        let span = this.xs[high] - this.xs[low];
+        let t = span > 0 ? (p - this.xs[low]) / span : 0;
+        return this.ys[low] + (this.ys[high] - this.ys[low]) * t;
     }
 
     private easeIn(p: f64): f64 {
@@ -99,6 +117,52 @@ function easeOf(name: string): Ease {
     ease.mode = mode == "in" ? MODE_IN : mode == "inout" ? MODE_IN_OUT : MODE_OUT;
     easeCache.set(name, ease);
     return ease;
+}
+
+const CUSTOM_STEPS = 40;
+
+function numbersIn(text: string): Array<f64> {
+    let out: Array<f64> = [];
+    let token = "";
+    for (let i = 0; i <= text.length; i++) {
+        let c = i < text.length ? text.charAt(i) : ",";
+        let digit = (c >= "0" && c <= "9") || c == "." || c == "e" || (c == "-" && (token == "" || token.endsWith("e")));
+        if (digit) {
+            token += c;
+            continue;
+        }
+        if (token != "") out.push(parseFloat(token));
+        token = c == "-" ? "-" : "";
+    }
+    return out;
+}
+
+// GSAP's CustomEase: a curve drawn as an SVG path of cubic segments, or the four numbers of one cubic bezier.
+export class CustomEase {
+    static create(name: string, data: string): string {
+        let n = numbersIn(data);
+        if (n.length == 4) n = [0, 0, n[0], n[1], n[2], n[3], 1, 1];
+        let ease = new Ease();
+        ease.family = EASE_CUSTOM;
+        for (let i = 2; i + 5 < n.length; i += 6) {
+            let x0 = n[i - 2];
+            let y0 = n[i - 1];
+            for (let step = i == 2 ? 0 : 1; step <= CUSTOM_STEPS; step++) {
+                let t = <f64>step / CUSTOM_STEPS;
+                let u = 1 - t;
+                ease.xs.push(u * u * u * x0 + 3 * u * u * t * n[i] + 3 * u * t * t * n[i + 2] + t * t * t * n[i + 4]);
+                ease.ys.push(u * u * u * y0 + 3 * u * u * t * n[i + 1] + 3 * u * t * t * n[i + 3] + t * t * t * n[i + 5]);
+            }
+        }
+        if (ease.xs.length < 2) ease.family = EASE_NONE;
+        easeCache.set(name, ease);
+        return name;
+    }
+
+    // The ease's name, or empty text when there is none by that name.
+    static get(name: string): string {
+        return easeCache.has(name) ? name : "";
+    }
 }
 
 export class Physics2D {
@@ -393,10 +457,15 @@ export class Animation {
             let after = this.afterwards;
             this.afterwards = null;
             if (after != null) after();
-            let settled = this.settled;
-            if (settled != null) settled.resolve();
-            this.settled = null;
+            this.settle();
         }
+    }
+
+    // Lets go of whatever awaits this, which a kill alone leaves waiting as GSAP does.
+    settle(): void {
+        let settled = this.settled;
+        this.settled = null;
+        if (settled != null) settled.resolve();
     }
 
     // What `await tween` waits on in GSAP.
@@ -874,6 +943,14 @@ export class Tweens {
         }
     }
 
+    static of(target: Tweenable): Array<Animation> {
+        let out: Array<Animation> = [];
+        for (let i = 0; i < Tweens.active.length; i++) {
+            if (Tweens.active[i].hasTarget(target)) out.push(Tweens.active[i]);
+        }
+        return out;
+    }
+
     static killOf(target: Tweenable): void {
         let list = Tweens.active.slice(0);
         for (let i = 0; i < list.length; i++) {
@@ -973,6 +1050,13 @@ export class Gsap {
 
     delayedCall(delay: f64, callback: () => void): Tween {
         return this.to<Array<Tweenable>>([], { duration: 0, delay, onStart: callback });
+    }
+
+    getTweensOf<T>(targets: T): Array<Animation> {
+        let list = targetsOf<T>(targets);
+        let out: Array<Animation> = [];
+        for (let i = 0; i < list.length; i++) out = out.concat(Tweens.of(list[i]));
+        return out;
     }
 
     killTweensOf<T>(targets: T): void {

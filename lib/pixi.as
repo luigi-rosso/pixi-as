@@ -16,6 +16,7 @@ export * from "./nine_slice_sprite";
 export * from "./render_texture";
 export * from "./runtime";
 export * from "./sound";
+export * from "./spine";
 export * from "./sprite";
 export * from "./spritesheet";
 export * from "./str";

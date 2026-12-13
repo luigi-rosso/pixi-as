@@ -249,6 +249,9 @@ export class Container extends Tweenable {
         if (!isNaN(o.height)) this.height = o.height;
     }
 
+    // Called each frame this object is drawn, before it draws.
+    onRender: (() => void)? = null;
+
     // Pixi's older name for label.
     get name(): string { return this.label; }
     set name(value: string) { this.label = value; }
@@ -627,6 +630,8 @@ export class Container extends Tweenable {
     renderSelf(renderer: Renderer, blend: BlendMode): void {}
 
     render(renderer: Renderer, inherited: BlendMode): void {
+        let onRender = this.onRender;
+        if (onRender != null) onRender();
         if (!this.visible || !this.renderable || this.alpha <= 0 || this.maskUses > 0) return;
         let blend = blendModeOf(this.blendMode, inherited);
         renderer.save();
