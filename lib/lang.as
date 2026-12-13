@@ -73,21 +73,6 @@ export function textAt(items: Array<string>?, index: f64): string {
     return items != null && i >= 0 && i < items!.length ? items![i] : "";
 }
 
-// A store at a list's end adds to it, as it does in JavaScript, where a plain store traps here.
-export function put<T>(items: Array<T>, index: f64, value: T): void {
-    let i = <i32>index;
-    if (i == items.length) items.push(value);
-    else items[i] = value;
-}
-
-// A number stored past the end leaves missing numbers before it.
-export function putNumber(items: Array<f64>, index: f64, value: f64): void {
-    let i = <i32>index;
-    while (items.length < i) items.push(NaN);
-    if (i == items.length) items.push(value);
-    else items[i] = value;
-}
-
 // pop and shift for a list that may be empty, which answer undefined in JavaScript and trap here.
 export function popFrom<T>(items: Array<T>): T? {
     return items.length > 0 ? items.pop() : null;

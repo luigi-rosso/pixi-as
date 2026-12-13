@@ -159,8 +159,8 @@ declares and exports things stays a module.
   the end, and a list grown through `length`.
 - `a && b()` as a statement, `Map` and `Set` `forEach`, `array.push(...list)`, `[...a, ...b]`, `Array.from`,
   `this.method.bind(this)`, rest parameters, overload signatures, `await` of a tween.
-- Writes JavaScript grows a list for and AnimaScript traps on: `list[list.length] = x` to `put`, and `pop` and
-  `shift` of a list that may be empty to `popFrom` and `shiftFrom`.
+- `pop` and `shift` of a list that may be empty, which answer `undefined` in JavaScript and trap here, to `popFrom`
+  and `shiftFrom`, and `list?.[i]` on a list that may be missing.
 - `constructor(options: Partial<Options> = {})` with `{ ...defaults, ...options }`: where `Options` is
   `typeof defaults`, the class starts with the defaults' own values, so a field the caller leaves out keeps them.
 - An interface that extends a library class and that classes satisfy by shape alone (`interface AppScreen extends

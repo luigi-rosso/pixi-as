@@ -2276,8 +2276,6 @@ class Porter {
     if (kind === ts.SyntaxKind.PlusEqualsToken && this.isString(node.left)) {
       return between(this.emit(node.left), this.asText(node.right));
     }
-    const put = kind === ts.SyntaxKind.EqualsToken ? this.emitPut(node) : null;
-    if (put) return put;
     // Two whole numbers divide as integers in AnimaScript, never in JavaScript.
     if (kind === ts.SyntaxKind.SlashToken && this.isIntExpression(node.left) && this.isIntExpression(node.right)) {
       return between(`<f64>${this.parenthesized(node.left)}`, this.emit(node.right));
@@ -2544,19 +2542,6 @@ class Porter {
     if (name === 'f64') return 'numberAt';
     if (name === 'string') return 'textAt';
     return name && name !== 'bool' && this.isNullTested(node) ? 'at' : null;
-  }
-
-  // A store that may land at a list's end, where JavaScript grows the list and AnimaScript traps.
-  emitPut(node) {
-    const target = node.left;
-    if (!ts.isElementAccessExpression(target) || !ts.isExpressionStatement(node.parent)) return null;
-    const listType = this.checker.getTypeAtLocation(target.expression);
-    if (!this.checker.isArrayType(listType) || !this.isNumber(target.argumentExpression) || this.indexInRange(target)) return null;
-    const element = this.checker.getTypeArguments(listType)[0];
-    if (!element || element.flags & ts.TypeFlags.Any) return null;
-    const helper = this.typeName(element, node, false) === 'f64' ? 'putNumber' : 'put';
-    this.usePixi(helper);
-    return `${helper}(${this.emit(target.expression)}, ${this.emit(target.argumentExpression)}, ${this.emit(node.right)})`;
   }
 
   // `pop` and `shift` answer undefined for an empty list in JavaScript and trap here. Where the code
