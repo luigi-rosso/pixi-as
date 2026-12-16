@@ -56,6 +56,52 @@ export function find<T>(items: Array<T>, test: (item: T) => bool): T? {
     return null;
 }
 
+// A list's find for a test that takes the index and the list as well.
+export function findWhere<T>(items: Array<T>, test: (item: T, index: i32, list: Array<T>) => bool): T? {
+    for (let i = 0; i < items.length; i++) {
+        if (test(items[i], i, items)) return items[i];
+    }
+    return null;
+}
+
+// A list's flatMap: the lists the function answers with, end to end.
+export function flatMap<T, U>(items: Array<T>, each: (item: T, index: i32, list: Array<T>) => Array<U>): Array<U> {
+    let out: Array<U> = [];
+    for (let i = 0; i < items.length; i++) {
+        let made = each(items[i], i, items);
+        for (let j = 0; j < made.length; j++) out.push(made[j]);
+    }
+    return out;
+}
+
+// Promise.resolve() with no value
+export function settledPromise(): Promise<void> {
+    let made = new Promise<void>();
+    made.resolve();
+    return made;
+}
+
+// new Promise(run): the reject function does nothing, as a promise cannot be rejected here
+export function promiseOf<T>(run: (resolve: (value: T) => void, reject: () => void) => void): Promise<T> {
+    let made = new Promise<T>();
+    run((value: T): void => made.resolve(value), (): void => {});
+    return made;
+}
+
+// new Promise<void>(run)
+export function voidPromise(run: (resolve: () => void, reject: () => void) => void): Promise<void> {
+    let made = new Promise<void>();
+    run((): void => made.resolve(), (): void => {});
+    return made;
+}
+
+// new Set(list)
+export function setOf<T>(items: Array<T>): Set<T> {
+    let out = new Set<T>();
+    for (let i = 0; i < items.length; i++) out.add(items[i]);
+    return out;
+}
+
 // The item at an index, or null past either end as JavaScript answers undefined. A missing list reads the same,
 // as `list?.[index]` does.
 export function at<T>(items: Array<T>?, index: f64): T? {
@@ -112,6 +158,13 @@ export function splitAny(text: string, separators: Array<string>): Array<string>
     return out;
 }
 
+// A list as one whose items may be missing, which a list of ones that are all there is not here.
+export function gapped<T>(items: Array<T>): Array<T?> {
+    let out: Array<T?> = [];
+    for (let i = 0; i < items.length; i++) out.push(items[i]);
+    return out;
+}
+
 // A list without its gaps.
 export function compact<T>(items: Array<T?>): Array<T> {
     let out: Array<T> = [];
@@ -165,4 +218,56 @@ export class Class<T> extends ClassBase {
 // What `object.constructor` answers in JavaScript.
 export interface Constructed {
     classOf(): ClassBase;
+}
+
+// A TypeScript tuple of two types.
+export class Pair<A, B> {
+    first: A;
+    second: B;
+
+    constructor(first: A, second: B) {
+        this.first = first;
+        this.second = second;
+    }
+}
+
+// A TypeScript tuple of three types.
+export class Triple<A, B, C> {
+    first: A;
+    second: B;
+    third: C;
+
+    constructor(first: A, second: B, third: C) {
+        this.first = first;
+        this.second = second;
+        this.third = third;
+    }
+}
+
+// What `map.entries()` lists in JavaScript: each key with its value.
+export function mapEntries<K, V>(map: Map<K, V>): Array<Pair<K, V>> {
+    const pairs: Array<Pair<K, V>> = [];
+    for (const key of map.keys()) pairs.push(new Pair<K, V>(key, map.get(key)));
+    return pairs;
+}
+
+// What `new Map(pairs)` builds in JavaScript from pairs of two kinds.
+export function mapOfEntries<K, V>(pairs: Array<Pair<K, V>>): Map<K, V> {
+    const out = new Map<K, V>();
+    for (let i = 0; i < pairs.length; i++) out.set(pairs[i].first, pairs[i].second);
+    return out;
+}
+
+// What `new Map(pairs)` builds in JavaScript from pairs of one kind, each a list of two.
+export function mapOfPairs<T>(pairs: Array<Array<T>>): Map<T, T> {
+    const out = new Map<T, T>();
+    for (let i = 0; i < pairs.length; i++) out.set(pairs[i][0], pairs[i][1]);
+    return out;
+}
+
+// What `Array.from({ length }, make)` builds in JavaScript: a list of what `make` answers for each index.
+export function listFrom<T>(length: f64, make: (index: f64) => T): Array<T> {
+    const items: Array<T> = [];
+    for (let index = 0; index < length; index++) items.push(make(index));
+    return items;
 }

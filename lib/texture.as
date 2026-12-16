@@ -1,4 +1,5 @@
-import { Image, ImageFilter, ImageSampler, ImageWrap, TriangleBuffer, VertexBuffer } from "rive/image";
+import { Image, ImageFilter, ImageSampler, ImageWrap, MeshInstances, TriangleBuffer, VertexBuffer } from "rive/image";
+import { Mat2D } from "rive/mat2d";
 import { BlendMode } from "rive/paint";
 import { Renderer } from "rive/renderer";
 import { Vector } from "rive/vector";
@@ -8,6 +9,21 @@ import { Point, Rectangle } from "./math";
 import { Runtime } from "./runtime";
 import { Spritesheet, SpritesheetData } from "./spritesheet";
 import { svgTexture } from "./svg";
+
+// The renderer adds an image only as an instance; the additive blend mode alone draws it normal.
+export function drawMesh(
+    renderer: Renderer, image: Image, sampler: ImageSampler,
+    vertices: VertexBuffer, uvs: VertexBuffer, triangles: TriangleBuffer,
+    blend: BlendMode, opacity: f32 = 1
+): void {
+    if (blend != BlendMode.additive) {
+        renderer.drawImageMesh(image, sampler, vertices, uvs, triangles, blend, opacity);
+        return;
+    }
+    let instance = new MeshInstances(1);
+    instance.set(0, Mat2D.identity(), opacity, 1);
+    renderer.drawImageMeshInstanced(image, sampler, vertices, uvs, triangles, instance);
+}
 
 export class SCALE_MODES {
     static NEAREST: string = "nearest";
@@ -84,6 +100,38 @@ export class OpacityScope {
     static depth: i32 = 0;
 }
 
+export class BufferImageSourceOptions {
+    resource!: Uint8Array;
+    width: f64 = 1;
+    height: f64 = 1;
+    alphaMode: string = "premultiplied-alpha";
+}
+
+// A source made from premultiplied RGBA8 pixels the code fills in.
+export class BufferImageSource extends TextureSource {
+    resource: Uint8Array;
+    private pixelWidth: u32;
+    private pixelHeight: u32;
+
+    constructor(options: BufferImageSourceOptions) {
+        super(null);
+        this.resource = options.resource;
+        this.pixelWidth = <u32>options.width;
+        this.pixelHeight = <u32>options.height;
+        this.update();
+    }
+
+    update(): void {
+        let size = <i32>(this.pixelWidth * this.pixelHeight * 4);
+        let pixels = new ArrayBuffer(size);
+        let view = new DataView(pixels);
+        for (let i = 0; i < size && i < this.resource.length; i++) view.setUint8(i, this.resource[i]);
+        this.image = Image.fromPixels(this.pixelWidth, this.pixelHeight, pixels);
+    }
+
+    destroy(): void {}
+}
+
 export class Texture {
     source: TextureSource;
     label: string = "";
@@ -120,9 +168,26 @@ export class Texture {
         this.rotate = rotate;
     }
 
+    // The runtime frees an image when nothing holds it, so there is nothing to do.
+    destroy(_source: bool = false): void {}
+
     get frame(): Rectangle {
         let f = this.subFrame;
         return f != null ? f : new Rectangle(0, 0, this.source.width, this.source.height);
+    }
+
+    // True while the texture shows its whole source; set false, it keeps a frame the code can edit.
+    get noFrame(): bool { return this.subFrame == null; }
+    set noFrame(value: bool) {
+        if (value) this.subFrame = null;
+        else if (this.subFrame == null) this.subFrame = new Rectangle(0, 0, this.source.width, this.source.height);
+    }
+
+    // Takes up a frame or source changed since the last draw.
+    update(): void {
+        this.meshVertices = null;
+        this.meshUvs = null;
+        this.meshTriangles = null;
     }
 
     get orig(): Rectangle {
@@ -223,10 +288,10 @@ export class Texture {
     drawFrame(renderer: Renderer, blend: BlendMode): void {
         let image = this.source.image;
         if (image == null) return;
-        if (this.isFullFrame && OpacityScope.depth == 0) {
+        if (this.isFullFrame && OpacityScope.depth == 0 && blend != BlendMode.additive) {
             renderer.drawImage(image, this.source.sampler, blend, 1);
         } else {
-            renderer.drawImageMesh(image, this.source.sampler, this.vertices(), this.uvs(), this.triangles(), blend, 1);
+            drawMesh(renderer, image, this.source.sampler, this.vertices(), this.uvs(), this.triangles(), blend);
         }
     }
 
@@ -290,6 +355,13 @@ export class Assets {
     private static bundles: Map<string, Array<AssetEntry>> = new Map<string, Array<AssetEntry>>();
 
     // The file an alias stands for.
+    // Forgets what was loaded, so the next load reads its file again.
+    static reset(): void {
+        Assets.cache.clear();
+        Assets.sheets.clear();
+        Assets.contexts.clear();
+    }
+
     static resolve(source: string): string {
         return Assets.aliases.has(source) ? Assets.aliases.get(source) : source;
     }

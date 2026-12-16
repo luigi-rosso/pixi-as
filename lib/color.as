@@ -158,6 +158,11 @@ export function colorOf<T>(value: T): f64 {
     return changetype<Color>(value).toNumber();
 }
 
+// The alpha a colour written as text carries, 1 for any other colour.
+export function alphaOf<T>(value: T): f64 {
+    return isString<T>() ? parseColor(changetype<string>(value)).alpha : 1;
+}
+
 function hexByte(value: f64): string {
     let digits = "0123456789abcdef";
     let v = <i32>Math.min(255, Math.max(0, Math.round(value)));

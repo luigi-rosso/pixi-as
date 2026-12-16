@@ -5,7 +5,7 @@ import { Vector } from "rive/vector";
 import { Matrix, Point } from "./math";
 import { Runtime } from "./runtime";
 import { SizedSprite, SpriteOptions } from "./sprite";
-import { Assets, Texture } from "./texture";
+import { Assets, drawMesh, Texture } from "./texture";
 
 export class TilingSpriteOptions extends SpriteOptions {
     tilePosition: Point? = null;
@@ -79,9 +79,8 @@ export class TilingSprite extends SizedSprite {
             this.tilePosition.x, this.tilePosition.y, this.tileScale.x, this.tileScale.y,
             this.tileRotation, this.applyAnchorToTexture ? 1 : 0, texture.width, texture.height,
         ])) this.rebuild();
-        renderer.drawImageMesh(
-            image, ImageSampler(ImageWrap.repeat, ImageWrap.repeat, texture.source.filter),
-            this.meshVertices, this.meshUvs, texture.triangles(),
-            blend, 1);
+        drawMesh(
+            renderer, image, ImageSampler(ImageWrap.repeat, ImageWrap.repeat, texture.source.filter),
+            this.meshVertices, this.meshUvs, texture.triangles(), blend);
     }
 }

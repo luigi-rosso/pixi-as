@@ -5,6 +5,7 @@ import { Font, Text as RiveText, TextAlign, TextRunStyle, TextSizing, TextWrap }
 import { toRiveColor } from "./color";
 import { Container, ContainerOptions } from "./container";
 import { Dict } from "./dict";
+import { FontFaceSet } from "./dom";
 import { FillGradient } from "./gradient";
 import { StrokeStyle } from "./graphics";
 import { Bounds, Matrix, Point } from "./math";
@@ -201,14 +202,26 @@ export class Fonts {
         return blob != null ? Font.decode(blob.toArrayBuffer()) : null;
     }
 
-    // The font asset named after the family, as written or lowercased with
-    // spaces removed, at the nearest weight the font has.
+    // The asset of one family: the one a FontFace gave it, or the one named
+    // after it as written or lowercased with spaces removed.
+    private static named(family: string): Font? {
+        let added = FontFaceSet.assetOf(family);
+        if (added != null) return Fonts.find(added);
+        let base = Fonts.find(family);
+        return base != null ? base : Fonts.find(family.toLowerCase().replaceAll(" ", ""));
+    }
+
+    // The font asset of the first family of a CSS list that has one, at the
+    // nearest weight the font has.
     static get(name: string, weight: string): Font? {
         let family = Fonts.aliases.has(name) ? Fonts.aliases.get(name) : name;
         let key = family + "|" + weight;
         if (Fonts.cache.has(key)) return Fonts.cache.get(key);
-        let base = Fonts.find(family);
-        if (base == null) base = Fonts.find(family.toLowerCase().replaceAll(" ", ""));
+        let base: Font? = null;
+        let listed = family.split(",");
+        for (let i = 0; i < listed.length && base == null; i++) {
+            base = Fonts.named(listed[i].trim().replaceAll("\"", "").replaceAll("'", ""));
+        }
         if (base == null) {
             base = Fonts.find(FALLBACK_FONT);
             if (base != null && family != "Arial") {
@@ -237,8 +250,21 @@ export class Fonts {
     }
 }
 
+// Pixi's measurer of text that is not on the stage.
+export class CanvasTextMetrics {
+    width: f64 = 0;
+    height: f64 = 0;
+
+    static measureText(text: string, style: TextStyle): CanvasTextMetrics {
+        let made = new Text({ text: text, style: style });
+        return { width: made.width, height: made.height };
+    }
+}
+
 export class Text extends Container {
     anchor: Point = new Point();
+    // Text is drawn from outlines at any scale, so this is kept only to be read back.
+    resolution: f64 = 1;
 
     private textValue: string = "";
     private styleValue: TextStyle = new TextStyle();
@@ -319,13 +345,18 @@ export class Text extends Container {
         m.addPoint(<f64>b.v0.x, <f64>b.v0.y);
         m.addPoint(<f64>b.v1.x, <f64>b.v1.y);
         if (s.wordWrap) {
-            // Pixi measures the widest line, not the width it wrapped to.
-            let widest: f64 = 0;
+            // Pixi measures the lines, not the width they wrapped to.
+            let left: f64 = Infinity;
+            let right: f64 = -Infinity;
             for (let i = 0; i < text.lineCount; i++) {
-                let w = <f64>text.line(i).width;
-                if (w > widest) widest = w;
+                let line = text.line(i);
+                left = Math.min(left, <f64>line.x);
+                right = Math.max(right, <f64>line.x + <f64>line.width);
             }
-            m.maxX = m.minX + widest;
+            if (left < right) {
+                m.minX = left;
+                m.maxX = right;
+            }
         }
         return text;
     }

@@ -1,3 +1,4 @@
+import { Canvas } from "rive/canvas";
 import { Renderer } from "rive/renderer";
 import { BlendMode } from "rive/paint";
 import { Path } from "rive/path";
@@ -5,8 +6,8 @@ import { Vector } from "rive/vector";
 import { Mat2D } from "rive/mat2d";
 import { Bounds, DEG_TO_RAD, HitArea, Matrix, Point, RAD_TO_DEG, Rectangle } from "./math";
 import { toRiveColor } from "./color";
-import { alphaMaskOf, drawFiltered, Filter, FilterEffect } from "./filters";
-import { OpacityScope } from "./texture";
+import { alphaMaskOf, drawFiltered, Filter, FilterEffect, RenderSpace } from "./filters";
+import { OpacityScope, Texture, TextureSource } from "./texture";
 import { Tweenable } from "./tweenable";
 
 export class FederatedPointerEvent {
@@ -128,6 +129,12 @@ export class ContainerOptions {
     children: Array<Container>? = null;
     parent: Container? = null;
     mask: Container? = null;
+}
+
+export class CacheAsTextureOptions {
+    resolution: f64 = 1;
+    antialias: bool = false;
+    scaleMode: string = "linear";
 }
 
 export class MaskOptions {
@@ -312,10 +319,78 @@ export class Container extends Tweenable {
         }
     }
 
-    // Drawing is not cached here; the call is kept so ports need no edit.
-    cacheAsTexture(enabled: bool = true): void {}
-    updateCacheTexture(): void {}
-    get isCachedAsTexture(): bool { return false; }
+    private cacheOptions: CacheAsTextureOptions? = null;
+    private cacheStale: bool = false;
+    private cacheCanvas: Canvas? = null;
+    private cacheTexture: Texture? = null;
+    private cacheX: f64 = 0;
+    private cacheY: f64 = 0;
+
+    // As in Pixi, what is inside is drawn again only when either call asks.
+    cacheAsTexture(enabled: bool = true, options: CacheAsTextureOptions? = null): void {
+        this.cacheOptions = enabled ? (options != null ? options : new CacheAsTextureOptions()) : null;
+        this.cacheStale = enabled;
+        if (enabled) return;
+        let canvas = this.cacheCanvas;
+        if (canvas != null) canvas.release();
+        this.cacheCanvas = null;
+        this.cacheTexture = null;
+    }
+
+    updateCacheTexture(): void {
+        this.cacheStale = this.cacheOptions != null;
+    }
+    get isCachedAsTexture(): bool { return this.cacheOptions != null; }
+
+    // Draws what is inside this container into its cache, in its own space.
+    private fillCache(options: CacheAsTextureOptions): bool {
+        let bounds = this.getLocalBounds();
+        let x = Math.floor(bounds.minX);
+        let y = Math.floor(bounds.minY);
+        let resolution = options.resolution > 0 ? options.resolution : 1;
+        let width = <u32>Math.ceil((Math.ceil(bounds.maxX) - x) * resolution);
+        let height = <u32>Math.ceil((Math.ceil(bounds.maxY) - y) * resolution);
+        if (width == 0 || height == 0) return false;
+        let canvas = this.cacheCanvas;
+        if (canvas == null) canvas = new Canvas(width, height);
+        else if (canvas.width != width || canvas.height != height) canvas.resize(width, height);
+        let frame = canvas.beginFrame(0);
+        if (frame == null) return false;
+        let outer = RenderSpace.current;
+        let inner = new RenderSpace();
+        inner.matrix = this.worldTransform.invert().translate(-x, -y).scale(resolution, resolution);
+        inner.width = <f64>width;
+        inner.height = <f64>height;
+        RenderSpace.current = inner;
+        let depth = OpacityScope.depth;
+        OpacityScope.depth = 0;
+        frame.transform(new Matrix(resolution, 0, 0, resolution, -x * resolution, -y * resolution).toMat2D());
+        this.renderInside(frame, BlendMode.srcOver);
+        OpacityScope.depth = depth;
+        RenderSpace.current = outer;
+        canvas.endFrame();
+        let source = new TextureSource(canvas.image);
+        source.scaleMode = options.scaleMode;
+        this.cacheCanvas = canvas;
+        this.cacheTexture = new Texture(source);
+        this.cacheX = x;
+        this.cacheY = y;
+        this.cacheStale = false;
+        return true;
+    }
+
+    // False when the container is not cached, and what is inside draws as usual.
+    private drawCache(renderer: Renderer, blend: BlendMode): bool {
+        let options = this.cacheOptions;
+        if (options == null) return false;
+        if ((this.cacheStale || this.cacheTexture == null) && !this.fillCache(options)) return false;
+        let scale = 1 / (options.resolution > 0 ? options.resolution : 1);
+        renderer.save();
+        renderer.transform(new Matrix(scale, 0, 0, scale, this.cacheX, this.cacheY).toMat2D());
+        this.cacheTexture!.drawFrame(renderer, blend);
+        renderer.restore();
+        return true;
+    }
 
     get width(): f64 {
         return Math.abs(this.scale.x) * this.getLocalBounds().width;
@@ -453,15 +528,24 @@ export class Container extends Tweenable {
     }
 
     destroy<T = DestroyOptions?>(options: T = null): void {
-        let withChildren = false;
         if (isBoolean<T>()) {
-            withChildren = <bool>options;
+            let all = new DestroyOptions();
+            all.children = <bool>options;
+            this.onDestroy(all);
         } else if (options != null && options instanceof DestroyOptions) {
-            withChildren = (options as DestroyOptions).children;
+            this.onDestroy(options as DestroyOptions);
+        } else {
+            this.onDestroy(null);
         }
+    }
+
+    // What destroy does, for a subclass to override: a generic method cannot be.
+    onDestroy(options: DestroyOptions?): void {
+        let withChildren = options != null && options.children;
         this.removeFromParent();
         this.mask = null;
         this.filters = null;
+        this.cacheAsTexture(false);
         this.listeners = null;
         this.destroyed = true;
         let old = this.children;
@@ -671,6 +755,11 @@ export class Container extends Tweenable {
             OpacityScope.depth++;
         }
         if (this.tint != 0xffffff) renderer.modulateColor(toRiveColor(this.tint, 1));
+        if (!this.drawCache(renderer, blend)) this.renderInside(renderer, blend);
+        if (faded) OpacityScope.depth--;
+    }
+
+    private renderInside(renderer: Renderer, blend: BlendMode): void {
         this.renderSelf(renderer, blend);
         if (this.sortableChildren && this.sortDirty) this.sortChildren();
         // A child may leave the tree from its own draw; walk a stable copy
@@ -679,7 +768,6 @@ export class Container extends Tweenable {
         for (let i = 0; i < list.length; i++) {
             if (list[i].includeInBuild) list[i].render(renderer, blend);
         }
-        if (faded) OpacityScope.depth--;
     }
 
     // Adds the geometry this object clips to when it is used as a mask.

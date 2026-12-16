@@ -57,11 +57,13 @@ export class RendererInfo {
     events: EventSystem;
     background: f64 = 0;
     canvas: Canvas;
+    extract: ExtractSystem;
 
     constructor(screen: Rectangle, events: EventSystem, canvas: Canvas) {
         this.screen = screen;
         this.events = events;
         this.canvas = canvas;
+        this.extract = new ExtractSystem(this);
     }
 
     get width(): f64 { return this.screen.width; }
@@ -98,6 +100,19 @@ export class RendererInfo {
         container.position.copyFrom(position);
         if (saved != null) saved.addChild(container); else copy.removeChild(container);
         return texture;
+    }
+}
+
+// Pixi's extract system, of which only the drawing of a container into a texture is here.
+export class ExtractSystem {
+    private renderer: RendererInfo;
+
+    constructor(renderer: RendererInfo) {
+        this.renderer = renderer;
+    }
+
+    texture(options: GenerateTextureOptions): RenderTexture {
+        return this.renderer.generateTexture(options);
     }
 }
 
@@ -356,7 +371,7 @@ export class Application {
         this.ticker.stop();
     }
 
-    destroy(): void {
+    destroy(_rendererOptions: bool = false, _options: bool = false): void {
         let index = Application.all.indexOf(this);
         if (index >= 0) Application.all.splice(index, 1);
         this.ticker.destroy();

@@ -191,12 +191,57 @@ declares and exports things stays a module.
   missing to `NaN` when it is.
 - `export * from`, sources indented with tabs, a file's opening comment kept at the top once, and a name the
   project declares winning over the library's name for something else.
+- A union of the project's data shapes to one class: where a field with a literal value tells the shapes apart, the
+  class has the fields of them all and each shape is a name for it; where nothing tells them apart, or a field is a
+  number in one shape and text in another, the value is a `Json` read by key.
+- `unknown` and a value of more than one plain kind (`string | number`, `Record<string, unknown>`) to `Json`, the
+  tests code makes of one (`typeof`, `Array.isArray`, `Number.isFinite`, `'key' in value`) to the `Json` method that
+  answers each, and a cast to one of the project's shapes (`value as Shape`, `as unknown as Shape`) to a function
+  written beside the code that reads the shape out field by field.
+- An imported JSON file to a module beside the port that parses the file when it is first asked for, a `.jsonc` file
+  the same with its comments and trailing commas taken out, a file imported as text (`?raw`) to a module that answers
+  the text, and an imported image, sound or font to the file's name, with the file copied into the project's assets.
+  A `.woff` or `.woff2` font is unpacked into the font file it wraps.
+- `try`/`catch` to the body and then the `finally`: nothing is caught here, so a failure the catch was written for
+  traps, or reads as missing where the library answers so. A `catch` the project's own `throw` reaches is reported,
+  and a promise's `.catch` is dropped and reported.
+- Tuples of two or three types to `Pair` and `Triple`, a tuple of one type to a list, `map.entries()`,
+  `Object.entries`, `new Map(pairs)`, `new Set(list)`, `for (const [key, value] of map)`, and a pattern bound in a
+  loop or a declaration, defaults included.
+- An object literal with getters or methods to a class written for it, which holds what the literal reads from around
+  it, an unnamed object type two files share to one class both name, and `type X = A & B` to a class with the fields
+  of both.
+- Regular expressions to the library's `Pattern` (`lib/regexp.as`): `test`, `exec`, `match`, `search`, `replace` and
+  `split`, with classes, groups, alternation, anchors and repeats under the flags `g`, `i`, `m` and `s`.
+- Chains that may break (`a?.b.length`, `list?.[i]`, `a?.b ?? fallback`, `a && object`) on numbers, flags, lists and
+  typed arrays, each to the missing value of its kind, and a list or text a JSON shape leaves out read as missing
+  rather than empty.
+- `typeof value` where the type says the answer, and a test for a browser class (`typeof FontFace !== 'undefined'`)
+  as true for a class the library has.
+- `#name` members, a type declared inside a function, `+text`, `void promise`, `Object.freeze`, `Date.now()` and
+  `performance.now()` as the frame clock, `Math.min` and `Math.max` of more than two numbers, `filter(Boolean)`,
+  `flatMap`, `Array.from({ length }, make)`, and `WeakMap` and `WeakSet` as `Map` and `Set`.
+- The project's own tsconfig path aliases to relative imports, a field its module augmentation adds to a library
+  class, tests left out, and `--skip` for the files a person writes by hand. A file the tool cannot read is reported
+  and the rest of the project still ports.
+- A function handed to a slot of more parameters wrapped to take them all, an object handed where an unnamed shape of
+  methods is wanted as functions that call its own, and a function with no mechanical port that nothing in the
+  project uses left out.
+- A `destroy` override to the library's `onDestroy`, gradient stops built by a mapping function to the library's
+  `ColorStop` with the alpha their colour text carries, and a colour put together at run time parsed there.
+- `jsonc-parser`'s `parse` to the library's `parseJsonc`.
+- `cacheAsTexture({ resolution })` to `cacheAsTexture(true, { resolution })`: the library takes the options after the
+  flag.
+- `new Audio(url)` to the library's `Audio`, which plays the audio asset with the file's name, and `HTMLAudioElement`
+  to its type.
+- `new FontFace(family, 'url(file.woff2)')` and `document.fonts.add(face)` to the library's stand ins: the family then
+  draws with the font asset named after the file.
 - Imports of `@esotericsoftware/spine-pixi-v8` and `spine-core` to `spine/index`, with `spine/` copied into the
   project, a skeleton's `.atlas` and `.skel` assets named apart from its JSON, and `new Spine(skeletonData)` to
   the options form. A Spine name or member the port does not have is reported by name.
 
-It reports and leaves for you: imports of other npm packages and JSON files, `try`/`catch`, union types with no
-shared base class, `any` as a generic's type argument, `implements` of a class, statics read through a class value, DOM calls beyond the few the
+It reports and leaves for you: imports of other npm packages, a `catch` the project's own `throw` reaches, an
+overloaded method told apart by `typeof` of one parameter, union types with no shared base class and no telling field, `any` as a generic's type argument, `implements` of a class, statics read through a class value, DOM calls beyond the few the
 library stands in for, and library members that do not exist yet.
 
 ## Coverage
@@ -227,7 +272,11 @@ library stands in for, and library members that do not exist yet.
 | `@pixi/sound`: `sound.add`, `play`, `stop`, volume, mute, loop, `Sound.from` | yes, in `lib/sound.as`, for wav, mp3 and flac; `speed` is not supported |
 | `typed-signals`: `Signal` with `connect`, `emit`, `disconnect` | yes, as `Signal0` to `Signal3` by the count of arguments |
 | Spine (`@esotericsoftware/spine-pixi-v8`, `spine-core` 4.2) | yes, in `spine/` and not `lib/`, under Spine's own licence: skeleton JSON and binary, atlases, region and mesh attachments, every timeline and constraint, clipping, skins, `AnimationState` with mixing and listeners, slot colours and blend modes, slot objects; no dark tint. See [Spine](#spine) |
-| `ParticleContainer` as its own class, video, GIF, `DOMContainer`, `cacheAsTexture` | not yet; `cacheAsTexture` is accepted and does nothing |
+| `cacheAsTexture`, `updateCacheTexture`, `isCachedAsTexture` | yes, with `resolution` and `scaleMode`; the cache is a GPU canvas of the container's local bounds, redrawn only when either call asks |
+| `Audio` elements: `new Audio(url)`, `volume`, `currentTime`, `loop`, `play`, `pause` | yes, over `lib/sound.as`; `playbackRate` other than 1 is not supported |
+| Web Audio: `AudioContext`, `createOscillator`, `createGain`, `AudioParam` | builds and stays silent, with one line in the log |
+| `FontFace`, `document.fonts.add`, CSS family lists in `fontFamily`, `.woff` and `.woff2` fonts | yes; the tool unpacks a web font into the font file it wraps |
+| `ParticleContainer` as its own class, video, GIF, `DOMContainer` | not yet |
 
 ### GSAP
 
@@ -271,6 +320,12 @@ Not carried: `InertiaPlugin`, `ScrollTrigger`, `MotionPath`, CSS targets and eas
 - **A `GraphicsContext` transform has Graphics' longer names.** `context.scale(2)` is `scaleTransform(2)`, and the
   same for `translate` and `rotate`, because `Container` owns `scale` and `rotation`. The tool rewrites these.
 - **Filters and sprite masks draw on the GPU canvas.** They render at resolution 1 and are capped at 4096 pixels.
+- **`blendMode = 'add'` adds for images too.** Sprites, meshes, tiling and nine slice sprites, cached containers and
+  Spine's additive slots draw as one instance with full additiveness, which is how Rive adds an image.
+- **A cached container is as large as its bounds.** `cacheAsTexture` draws into a canvas of the local bounds times the
+  resolution, with no cap.
+- **Nothing is caught.** AnimaScript has no exceptions: a `throw` traps, and the tool ports `try` as its body and
+  its `finally`.
 - **A fill winds clockwise.** Rive fills where a path winds clockwise, so the library turns every contour that way
   and holes the other. A shape that crosses itself fills only where it still winds clockwise.
 

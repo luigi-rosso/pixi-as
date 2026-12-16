@@ -3,6 +3,7 @@ import { BlendMode } from "rive/paint";
 import { TriangleBuffer } from "rive/image";
 import { Vector } from "rive/vector";
 import { SizedSprite, SpriteOptions } from "./sprite";
+import { drawMesh } from "./texture";
 
 export class NineSliceSpriteOptions extends SpriteOptions {
     leftWidth: f64 = NaN;
@@ -88,9 +89,6 @@ export class NineSliceSprite extends SizedSprite {
             this.leftWidth, this.topHeight, this.rightWidth, this.bottomHeight,
             frame.x, frame.y, frame.width, frame.height, texture.source.width, texture.source.height,
         ])) this.rebuild();
-        renderer.drawImageMesh(
-            image, texture.source.sampler,
-            this.meshVertices, this.meshUvs, NineSliceSprite.triangles(),
-            blend, 1);
+        drawMesh(renderer, image, texture.source.sampler, this.meshVertices, this.meshUvs, NineSliceSprite.triangles(), blend);
     }
 }

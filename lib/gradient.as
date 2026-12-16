@@ -2,6 +2,7 @@ import { Gradient, GradientStop } from "rive/paint";
 import { Vector } from "rive/vector";
 import { colorOf, toRiveColor } from "./color";
 import { Bounds, Point } from "./math";
+import { Runtime } from "./runtime";
 
 export class ColorStop {
     offset: f64 = 0;
@@ -20,6 +21,9 @@ export class FillGradientOptions {
     colorStops: Array<ColorStop> = [];
     // local measures in the filled shape's bounds, 0 to 1; global in pixels.
     textureSpace: string = "local";
+    // A radial gradient's squash and turn, which are not drawn here.
+    scale: f64 = NaN;
+    rotation: f64 = NaN;
 }
 
 export class FillGradient {
@@ -32,6 +36,9 @@ export class FillGradient {
     colorStops: Array<ColorStop> = [];
     textureSpace: string = "local";
 
+    // A gradient holds no texture here, so there is nothing to free.
+    destroy(): void {}
+
     constructor(options: FillGradientOptions? = null) {
         if (options == null) return;
         this.type = options.type;
@@ -43,6 +50,9 @@ export class FillGradient {
         this.outerRadius = options.outerRadius;
         this.colorStops = options.colorStops;
         this.textureSpace = options.textureSpace;
+        if ((!isNaN(options.scale) && options.scale != 1) || (!isNaN(options.rotation) && options.rotation != 0)) {
+            Runtime.unsupported("a radial gradient's scale and rotation");
+        }
     }
 
     addColorStop<T>(offset: f64, color: T): FillGradient {

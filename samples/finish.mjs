@@ -26,13 +26,15 @@ export function finish(here, { ARTBOARD, EDITS, EVERYWHERE }) {
   const apply = (name, old, replacement) => {
     const file = path.join(out, name);
     const text = fs.readFileSync(file, 'utf8');
-    if (!text.includes(old)) return false;
-    fs.writeFileSync(file, text.replaceAll(old, replacement));
+    // A pattern stands for text too long to write out, such as a whole function.
+    const changed = old instanceof RegExp ? text.replace(old, () => replacement) : text.replaceAll(old, replacement);
+    if (changed === text) return false;
+    fs.writeFileSync(file, changed);
     edits += 1;
     return true;
   };
   const miss = (where, old) => {
-    console.log(`${where}: no longer matches: ${JSON.stringify(old.slice(0, 70))}`);
+    console.log(`${where}: no longer matches: ${JSON.stringify(String(old).slice(0, 70))}`);
     missed += 1;
   };
   const ported = filesUnder(out).filter((name) => name.split(path.sep)[0] !== 'lib');

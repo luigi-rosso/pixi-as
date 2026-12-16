@@ -6,20 +6,6 @@ export const ARTBOARD = [428, 925];
 export const EVERYWHERE = [];
 
 export const EDITS = {
-    // The game picks from a list or from an object's values; only lists are picked from here.
-    "utils/random.as": [
-        [`export function randomItem<T>(obj: T, random: () => f64 = (): f64 => Math.random()): T[keyof T] {
-    if (Array.isArray(obj)) {
-        return obj[Math.floor(random() * obj.length)];
-    }
-
-    const keys = Object.keys(obj as Dict<unknown>);
-    const key = textAt(keys, Math.floor(random() * keys.length));
-    return obj[key as keyof T];
-}`, `export function randomItem<T>(obj: Array<T>, random: () => f64 = (): f64 => Math.random()): T {
-    return obj[<i32>Math.floor(random() * obj.length)];
-}`],
-    ],
     // The game reaches into a tween for the function that settles its promise.
     "utils/animation.as": [
         ["if ((tween)['_prom']) (tween)['_prom']();", "tween.settle();"],
@@ -82,6 +68,7 @@ class Navigation {`],
     // Our storage answers the stats themselves, where the game parses them from JSON.
     "utils/userStats.as": [
         ["if (!obj.truthy()) {", "if (!obj) {"],
+        ["return match3StatsDataOf(obj);", "return obj;"],
     ],
     "ui/TiledBackground.as": [
         ["this.sprite.tileTransform.rotation", "this.sprite.tileRotation"],

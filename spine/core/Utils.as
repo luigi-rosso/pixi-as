@@ -26,7 +26,7 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
  * THE SPINE RUNTIMES, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  *****************************************************************************/
-import { Dict, int32, Json, numberAt, resize, str, textAt } from '../../lib/pixi';
+import { Dict, int32, Json, numberAt, performance, resize, str, textAt } from '../../lib/pixi';
 import { Skeleton } from "./Skeleton";
 import { MixBlend } from "./Animation";
 
@@ -399,12 +399,12 @@ export class TimeKeeper {
     delta: f64 = 0;
     totalTime: f64 = 0;
 
-    private lastTime: f64 = Date.now() / 1000;
+    private lastTime: f64 = performance.now() / 1000;
     private frameCount: f64 = 0;
     private frameTime: f64 = 0;
 
     update() {
-        let now: f64 = Date.now() / 1000;
+        let now: f64 = performance.now() / 1000;
         this.delta = now - this.lastTime;
         this.frameTime += this.delta;
         this.totalTime += this.delta;

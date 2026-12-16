@@ -30,7 +30,7 @@ import { Renderer } from "rive/renderer";
 import { BlendMode } from "rive/paint";
 import { TriangleBuffer, VertexBuffer } from "rive/image";
 import { Vector } from "rive/vector";
-import { Assets, at, Bounds, Container, ContainerOptions, Json, Matrix, Point, Runtime, Texture as PixiTexture, Ticker, TickerCallback, toRiveColor } from "../lib/pixi";
+import { Assets, at, Bounds, Container, ContainerOptions, drawMesh, Json, Matrix, Point, Runtime, Texture as PixiTexture, Ticker, TickerCallback, toRiveColor } from "../lib/pixi";
 import { AnimationState } from "./core/AnimationState";
 import { AnimationStateData } from "./core/AnimationStateData";
 import { AtlasAttachmentLoader } from "./core/AtlasAttachmentLoader";
@@ -375,7 +375,7 @@ export class Spine extends Container {
             renderer.save();
             renderer.modulateColor(toRiveColor(draw.tint, 1));
         }
-        renderer.drawImageMesh(image, source.sampler, draw.vertices, draw.uvs, draw.triangles, mode, <f32>draw.alpha);
+        drawMesh(renderer, image, source.sampler, draw.vertices, draw.uvs, draw.triangles, mode, <f32>draw.alpha);
         if (tinted) renderer.restore();
     }
 

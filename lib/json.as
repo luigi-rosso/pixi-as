@@ -1,6 +1,7 @@
 import { Dynamic, DynamicKind } from "rive/dynamic";
 import { parseJson } from "rive/json";
 import { Dict } from "./dict";
+import { Pair } from "./lang";
 import { Runtime } from "./runtime";
 import { str } from "./str";
 
@@ -36,7 +37,11 @@ export class Json {
     static of<T>(value: T): Json {
         if (isBoolean<T>()) return new Json(Dynamic.fromBool(<bool>value), false);
         if (isFloat<T>() || isInteger<T>()) return new Json(Dynamic.fromNumber(<f64>value), false);
-        if (isString<T>()) return new Json(Dynamic.fromString(<string>value), false);
+        if (isString<T>()) {
+            // Text that may be missing arrives here as well, and a missing one is null.
+            let text = changetype<string?>(value);
+            return text == null ? Json.NULL : new Json(Dynamic.fromString(text), false);
+        }
         if (value instanceof Json) return value as Json;
         if (value instanceof Dict<f64>) {
             let dict = value as Dict<f64>;
@@ -46,6 +51,18 @@ export class Json {
         }
         Runtime.unsupported("a value of this type as JSON");
         return Json.UNDEFINED;
+    }
+
+    // Text that may be missing, which is undefined then.
+    static ofNumbers(values: Array<f64>?): Json {
+        return values != null ? new Json(Dynamic.fromNumbers(values), false) : Json.UNDEFINED;
+    }
+
+    static ofTexts(values: Array<string>?): Json {
+        if (values == null) return Json.UNDEFINED;
+        let out: Array<Dynamic?> = [];
+        for (let i = 0; i < values.length; i++) out.push(Dynamic.fromString(values[i]));
+        return new Json(Dynamic.fromArray(out), false);
     }
 
     private isKind(kind: DynamicKind): bool {
@@ -75,6 +92,70 @@ export class Json {
         if (value.kind == DynamicKind.number) return "number";
         if (value.kind == DynamicKind.string) return "string";
         return "object";
+    }
+
+    // Array.isArray
+    isList(): bool {
+        let value = this.value;
+        if (value == null || value.kind != DynamicKind.table) return false;
+        return Dynamic.length(value) > 0 || Dynamic.toJson(value) == "[]";
+    }
+
+    // Number.isFinite, which is false for anything but a number.
+    isFinite(): bool {
+        return this.isKind(DynamicKind.number) && isFinite(Dynamic.asNumber(this.value));
+    }
+
+    // Number.isInteger
+    isInteger(): bool {
+        return this.isFinite() && Math.floor(this.num()) == this.num();
+    }
+
+    // Number.isSafeInteger
+    isSafeInteger(): bool {
+        return this.isInteger() && Math.abs(this.num()) <= 9007199254740991;
+    }
+
+    // `{}`
+    static object(): Json {
+        return new Json(Dynamic.newTable(), false);
+    }
+
+    // A list of values as one value.
+    static listOf(items: Array<Json>): Json {
+        let out: Array<Dynamic?> = [];
+        for (let i = 0; i < items.length; i++) out.push(items[i].value);
+        return new Json(Dynamic.fromArray(out), false);
+    }
+
+    // `value.key = item`, answering the object so a literal can be written as a chain. Undefined leaves the key out.
+    set(key: string, item: Json): Json {
+        let value = this.value;
+        if (value == null || value.kind != DynamicKind.table) {
+            Runtime.unsupported("setting a key of a JSON value that is not an object");
+            return this;
+        }
+        if (item.missing) value.set(key, null);
+        else if (item.value == null) value.setNull(key);
+        else value.set(key, item.value);
+        return this;
+    }
+
+    // Object.assign(value, other)
+    setAll(other: Json): Json {
+        for (const key of other.keys()) this.set(key, other.get(key));
+        return this;
+    }
+
+    // `key in value`
+    has(key: string): bool {
+        let value = this.value;
+        return value != null && value.kind == DynamicKind.table && Dynamic.has(value, key);
+    }
+
+    // JSON.stringify, without its indent.
+    stringify(): string {
+        return Dynamic.toJson(this.value);
     }
 
     // `value.key`
@@ -121,6 +202,13 @@ export class Json {
         for (let i = 0; i < names.length; i++) {
             if (Json.indexOf(names[i]) < 0) out.push(names[i]);
         }
+        return out;
+    }
+
+    // Object.values
+    values(): Array<Json> {
+        let out: Array<Json> = [];
+        for (const key of this.keys()) out.push(this.get(key));
         return out;
     }
 
@@ -229,4 +317,67 @@ export class Json {
 export function jsonAt(items: Array<Json>, index: f64): Json {
     let i = <i32>index;
     return i >= 0 && i < items.length ? items[i] : Json.UNDEFINED;
+}
+
+// What `Object.entries(object)` lists in JavaScript, for a dictionary and for a Json object.
+export function dictEntries<T>(dict: Dict<T>): Array<Pair<string, T>> {
+    const pairs: Array<Pair<string, T>> = [];
+    for (const key of dict.keys()) pairs.push(new Pair<string, T>(key, dict[key]));
+    return pairs;
+}
+
+export function jsonEntries(json: Json): Array<Pair<string, Json>> {
+    const pairs: Array<Pair<string, Json>> = [];
+    for (const key of json.keys()) pairs.push(new Pair<string, Json>(key, json.get(key)));
+    return pairs;
+}
+
+// jsonc-parser's parse: JSON that may hold comments and trailing commas. A document that does not parse is logged
+// and reads as undefined; `errors` is left empty.
+export class JsoncOptions {
+    allowTrailingComma: bool = false;
+    disallowComments: bool = false;
+    allowEmptyContent: bool = false;
+}
+
+export function parseJsonc<E>(text: string, _errors: Array<E>? = null, _options: JsoncOptions? = null): Json {
+    let plain = "";
+    let start = 0;
+    let i = 0;
+    // Where a comma that may turn out to be a trailing one was written into `plain`.
+    let comma = -1;
+    while (i < text.length) {
+        const c = text.charCodeAt(i);
+        const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+        if (c == 0x22) {
+            i++;
+            while (i < text.length && text.charCodeAt(i) != 0x22) i += text.charCodeAt(i) == 0x5c ? 2 : 1;
+            i++;
+            comma = -1;
+        } else if (c == 0x2f && (next == 0x2f || next == 0x2a)) {
+            plain += text.substring(start, i);
+            if (next == 0x2f) {
+                while (i < text.length && text.charCodeAt(i) != 0x0a) i++;
+            } else {
+                i += 2;
+                while (i + 1 < text.length && !(text.charCodeAt(i) == 0x2a && text.charCodeAt(i + 1) == 0x2f)) i++;
+                i += 2;
+            }
+            start = i;
+        } else {
+            if (c == 0x2c) {
+                plain += text.substring(start, i);
+                start = i;
+                comma = plain.length;
+            } else if ((c == 0x7d || c == 0x5d) && comma >= 0) {
+                plain = plain.substring(0, comma) + text.substring(start + 1, i);
+                start = i;
+                comma = -1;
+            } else if (c != 0x20 && c != 0x09 && c != 0x0a && c != 0x0d) {
+                comma = -1;
+            }
+            i++;
+        }
+    }
+    return Json.parse(plain + text.substring(start));
 }

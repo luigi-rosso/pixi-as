@@ -13,7 +13,7 @@ import { blendModeOf, Container } from "./container";
 import { Bounds, Matrix, Point } from "./math";
 import { Runtime } from "./runtime";
 import { Sprite } from "./sprite";
-import { TextureSource } from "./texture";
+import { drawMesh, TextureSource } from "./texture";
 
 const SHADERS = "lib/filters/";
 // Every pass's uniform block opens with the input's size and clamp, as
@@ -308,7 +308,7 @@ export class FilterChain {
             triangles.add(0, 1, 2);
             triangles.add(0, 2, 3);
         }
-        renderer.drawImageMesh(this.images[this.current], ImageSampler(), this.vertices, this.uvs, triangles, blend, 1);
+        drawMesh(renderer, this.images[this.current], ImageSampler(), this.vertices, this.uvs, triangles, blend);
     }
 
     destroy(): void {

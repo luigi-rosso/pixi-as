@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import ts from 'typescript';
 import { cssColor } from './colors.mjs';
+import { unpackWebFont } from './woff.mjs';
 
 const TOOLS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PIXI_TYPES = path.join(TOOLS_DIR, 'node_modules/pixi.js/lib/index.d.ts');
@@ -29,22 +30,41 @@ const TYPE_NAMES = new Map([
   ['ObservablePoint', 'Point'],
   ['PointLike', 'Point'],
   ['ContainerChild', 'Container'],
+  ['BLEND_MODES', 'string'],
   ['Renderable', 'Container'],
   ['ViewContainer', 'Container'],
   ['FederatedEvent', 'FederatedPointerEvent'],
   ['FederatedMouseEvent', 'FederatedPointerEvent'],
   ['FederatedWheelEvent', 'FederatedPointerEvent'],
   ['ColorSource', 'f64'],
+  ['HTMLElement', 'DomElement'],
+  ['HTMLDivElement', 'DomElement'],
+  ['Element', 'DomElement'],
+  ['EventTarget', 'DomTarget'],
+  ['HTMLInputElement', 'DomInput'],
+  ['HTMLTextAreaElement', 'DomInput'],
+  ['HTMLAudioElement', 'Audio'],
+  ['CSSStyleDeclaration', 'CssStyle'],
+  ['DOMRect', 'DomRect'],
   ['Renderer', 'RendererInfo'],
   ['TextStyleOptions', 'TextStyle'],
   ['TweenTarget', 'Tweenable'],
 ]);
 
 // JavaScript's typed arrays, which AnimaScript has under the same names.
-const TYPED_ARRAYS = new Set(['Float32Array', 'Float64Array', 'Int8Array', 'Int16Array', 'Int32Array', 'Uint8Array', 'Uint8ClampedArray',
-  'Uint16Array', 'Uint32Array']);
+const WINDOW_TIMERS = new Set(['requestAnimationFrame', 'cancelAnimationFrame', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval']);
+// The library's classes for a tuple of two and of three types, and the field of each place.
+const TUPLE_CLASSES = { 2: 'Pair', 3: 'Triple' };
+const TUPLE_FIELDS = ['first', 'second', 'third'];
+const TYPED_ARRAYS = new Map([['Float32Array', 'f32'], ['Float64Array', 'f64'], ['Int8Array', 'i8'], ['Int16Array', 'i16'], ['Int32Array', 'i32'],
+  ['Uint8Array', 'u8'], ['Uint8ClampedArray', 'u8'], ['Uint16Array', 'u16'], ['Uint32Array', 'u32']]);
 
 // JavaScript's object forms of its plain values, written as types where the plain one is meant.
+// JavaScript's collections that let go of their keys, which are the plain ones here and keep them.
+const HELD_WEAKLY = new Map([['WeakMap', 'Map'], ['WeakSet', 'Set']]);
+// TypeScript's types that work another type out, which are written here as what they come to.
+const COMPUTED_TYPES = new Set(['ReturnType', 'Parameters', 'NonNullable', 'Awaited', 'Extract', 'Exclude']);
+const READ_ONLY = new Map([['ReadonlyMap', 'Map'], ['ReadonlySet', 'Set'], ['ReadonlyArray', 'Array']]);
 const BOXED = new Map([['Number', 'f64'], ['String', 'string'], ['Boolean', 'bool']]);
 
 // Browser event types, which are all one class in the library.
@@ -69,7 +89,7 @@ const NULLABLE_MEMBERS = new Set(['parent', 'mask', 'hitArea']);
 // Members Pixi lets a number stand in for a point.
 const POINT_FIELDS = new Set(['scale', 'anchor', 'pivot', 'position', 'skew', 'origin']);
 // Object shapes the library already has a class for, by their field names.
-const LIBRARY_SHAPES = new Map([['texture,time', 'FrameObject']]);
+const LIBRARY_SHAPES = new Map([['texture,time', 'FrameObject'], ['color,offset', 'ColorStop']]);
 // Pixi 7 names for a Graphics shape, which v8 still answers to.
 const GRAPHICS_V7 = new Map([['drawCircle', 'circle'], ['drawEllipse', 'ellipse'], ['drawPolygon', 'poly'], ['drawRect', 'rect'],
   ['drawRoundedRect', 'roundRect'], ['drawStar', 'star']]);
@@ -83,6 +103,13 @@ const BITWISE = new Map([
   [ts.SyntaxKind.LessThanLessThanEqualsToken, '<<='], [ts.SyntaxKind.GreaterThanGreaterThanEqualsToken, '>>='],
   [ts.SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken, '>>>='],
 ].map(([kind, text]) => [kind, { operator: text.replace(/=$/, ''), assigns: text.endsWith('='), unsigned: text.startsWith('>>>') }]));
+// Tests JavaScript makes of any value, by the Json method that answers each.
+const JSON_TESTS = new Map([['Array.isArray', 'isList'], ['Number.isFinite', 'isFinite'], ['Number.isInteger', 'isInteger'],
+  ['Number.isSafeInteger', 'isSafeInteger']]);
+// What a string's methods are called on the pattern they take.
+const REGEX_METHODS = new Map([['match', 'matchIn'], ['search', 'search'], ['split', 'split'], ['replace', 'replace'], ['replaceAll', 'replace']]);
+const REGEX_TYPES = new Map([['RegExp', 'Pattern'], ['RegExpExecArray', 'Array<string>'], ['RegExpMatchArray', 'Array<string>']]);
+const HAS_OWN = /^Object\.(prototype\.hasOwnProperty\.call|hasOwn)$/;
 const MISSING_FLAG = 'a missing flag reads as false here, so this cannot tell missing from false; give the flag a default';
 const LISTEN_METHODS = new Set(['on', 'once', 'addListener', 'addEventListener']);
 // Calls that find a listener again by its identity.
@@ -134,6 +161,7 @@ function libExports() {
 }
 
 const projectFacts = new WeakMap();
+const projectThrowers = new WeakMap();
 
 function isAbsent(node) {
   return node.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(node) && node.text === 'undefined');
@@ -154,9 +182,14 @@ function classValue(node, checker) {
   return symbol && symbol.flags & ts.SymbolFlags.Class && symbol.valueDeclaration ? symbol : null;
 }
 
-// Whether a written type is `any`, alone or among others.
+// The types of a value the code knows nothing about.
+const LOOSE = ts.TypeFlags.Any | ts.TypeFlags.Unknown;
+const PLAIN_KINDS = [ts.TypeFlags.StringLike, ts.TypeFlags.NumberLike, ts.TypeFlags.BooleanLike];
+
+// Whether a written type is `any` or `unknown`, alone or among others.
 function writesAny(type) {
-  return !!type && (type.kind === ts.SyntaxKind.AnyKeyword || (ts.isUnionTypeNode(type) && type.types.some(writesAny)));
+  return !!type && (type.kind === ts.SyntaxKind.AnyKeyword || type.kind === ts.SyntaxKind.UnknownKeyword
+    || (ts.isUnionTypeNode(type) && type.types.some(writesAny)));
 }
 
 // An enum named where a value goes, as in `Kind[name]` or `lookup(Kind, name)`, or null.
@@ -178,13 +211,142 @@ function madeBy(type) {
   return type?.getConstructSignatures()[0]?.getReturnType().getSymbol() ?? null;
 }
 
+// The object shapes a union is of, when a field all of them have tells them apart by its literal value, or null.
+function taggedShapes(type, checker) {
+  if (!type.isUnion()) return null;
+  const parts = type.types.filter((t) => !(t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)));
+  const isShape = (t) => !!(t.flags & ts.TypeFlags.Object) && !t.getCallSignatures().length && !t.getConstructSignatures().length
+    && !checker.isArrayLikeType(t) && !!t.getSymbol() && !(t.getSymbol().flags & ts.SymbolFlags.Class)
+    && t.getSymbol().declarations?.every((d) => !d.getSourceFile().isDeclarationFile && (ts.isInterfaceDeclaration(d) || ts.isTypeLiteralNode(d)))
+    && t.getProperties().every((p) => !(p.flags & ts.SymbolFlags.Method));
+  if (parts.length < 2 || !parts.every(isShape)) return null;
+  const literal = (t) => (t.isUnion() ? t.types.every(literal) : !!(t.flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral | ts.TypeFlags.BooleanLiteral)));
+  const tag = parts[0].getProperties().find((p) => parts.every((t) => {
+    const own = t.getProperty(p.name);
+    return own && literal(checker.getTypeOfSymbol(own));
+  }));
+  return tag ? parts : null;
+}
+
+// An unnamed union of the project's data shapes that are not one class and that no field tells apart: read by key.
+function isShapeChoice(type, checker, facts) {
+  if (!type.isUnion() || type.aliasSymbol) return false;
+  const parts = type.types.filter((t) => !(t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)));
+  const declOf = (t) => t.getSymbol()?.declarations?.[0];
+  const isShape = (t) => !!(t.flags & ts.TypeFlags.Object) && !!declOf(t) && !declOf(t).getSourceFile().isDeclarationFile
+    && (ts.isInterfaceDeclaration(declOf(t)) || ts.isTypeLiteralNode(declOf(t)))
+    && !t.getCallSignatures().length && t.getProperties().every((p) => !(p.flags & ts.SymbolFlags.Method));
+  if (parts.length < 2 || !parts.every(isShape)) return false;
+  return new Set(parts.map((t) => facts.merged.get(declOf(t)) ?? t)).size > 1 && !taggedShapes(type, checker);
+}
+
+// Unions that share a shape are one class, declared where the union of the most shapes is.
+function mergeUnions(unions, facts, checker) {
+  const groups = [];
+  for (const union of unions.sort((a, b) => b.types.length - a.types.length)) {
+    const group = groups.find((g) => union.types.some((t) => g.types.includes(t)));
+    if (group) {
+      group.types.push(...union.types.filter((t) => !group.types.includes(t)));
+      facts.mergedAliases.set(union.decl, group);
+      continue;
+    }
+    const made = { name: union.decl.name.text, file: union.decl.getSourceFile(), owner: union.decl, types: [...union.types] };
+    groups.push(made);
+    facts.mergedAliases.set(union.decl, made);
+  }
+  const kind = (type) => PLAIN_KINDS.find((plain) => type.flags & plain) ?? (type.isUnion() && type.types.every((t) => t.flags & PLAIN_KINDS[2]) ? PLAIN_KINDS[2] : 0);
+  for (const group of groups) for (const type of group.types) facts.merged.set(type.getSymbol().declarations[0], group);
+  for (const group of groups) {
+    // A field that is a number in one shape and text or a flag in another holds a Json, and so does one that is
+    // a choice of shapes in any of them.
+    group.loose = new Set();
+    for (const name of new Set(group.types.flatMap((type) => type.getProperties().map((property) => property.name)))) {
+      const types = group.types.filter((type) => type.getProperty(name)).map((type) => checker.getNonNullableType(checker.getTypeOfSymbol(type.getProperty(name))));
+      const kinds = new Set(types.map(kind));
+      if ((kinds.size > 1 && !kinds.has(0)) || types.some((type) => isShapeChoice(type, checker, facts))) group.loose.add(name);
+    }
+  }
+}
+
+// The project's functions that may throw: those with a `throw` no catch of their own takes, and those that call one.
+function throwersOf(program) {
+  if (projectThrowers.has(program)) return projectThrowers.get(program);
+  const checker = program.getTypeChecker();
+  const calls = new Map();
+  const found = new Set();
+  const visit = (node, fn, caught) => {
+    if (ts.isFunctionLike(node)) {
+      fn = node;
+      caught = false;
+      calls.set(fn, new Set());
+    }
+    if (ts.isTryStatement(node)) {
+      visit(node.tryBlock, fn, caught || !!node.catchClause);
+      if (node.catchClause) visit(node.catchClause, fn, caught);
+      if (node.finallyBlock) visit(node.finallyBlock, fn, caught);
+      return;
+    }
+    if (fn && !caught) {
+      if (ts.isThrowStatement(node)) found.add(fn);
+      const called = ts.isCallExpression(node) || ts.isNewExpression(node) ? checker.getResolvedSignature(node)?.declaration : null;
+      if (called) calls.get(fn).add(called);
+    }
+    ts.forEachChild(node, (child) => visit(child, fn, caught));
+  };
+  for (const file of program.getSourceFiles()) {
+    if (!file.isDeclarationFile && !program.isSourceFileFromExternalLibrary(file)) visit(file, null, false);
+  }
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const [fn, callees] of calls) {
+      if (found.has(fn) || ![...callees].some((callee) => found.has(callee))) continue;
+      found.add(fn);
+      grew = true;
+    }
+  }
+  projectThrowers.set(program, found);
+  return found;
+}
+
 // What only the whole project can say: the interfaces its classes implement and the classes it passes as values.
+// What tells one union of plain values from another: its members, whatever their order or whether it may be missing.
+function kindsKey(parts) {
+  return parts.filter((t) => !(t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined))).map((t) => t.id).sort().join(',');
+}
+
 function factsOf(program) {
   if (projectFacts.has(program)) return projectFacts.get(program);
   const checker = program.getTypeChecker();
-  const facts = { implemented: new Set(), classValues: new Set(), enumValues: new Set(), keyed: new Set(), dataShapes: [], structural: new Map(),
-    partial: new Set() };
+  const facts = { given: new Map(), implemented: new Set(), classValues: new Set(), enumValues: new Set(), keyed: new Set(), dataShapes: [], structural: new Map(),
+    partial: new Set(), merged: new Map(), mergedAliases: new Map(), literalTargets: new Set(), augmentedReads: new Map(), testedKinds: new Set(), literalMade: new Set(), used: new Map(), sharedShapes: new Map(), called: new Set() };
+  const unions = [];
+  const literals = new Set();
+  const roots = new Set(program.getRootFileNames());
+  // The files the port holds: those ported, and those a ported file imports, which a person writes.
+  facts.held = new Set();
+  for (const file of program.getSourceFiles()) {
+    if (!roots.has(file.fileName)) continue;
+    facts.held.add(file);
+    for (const statement of file.statements) {
+      const spec = (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) && statement.moduleSpecifier;
+      const target = spec && checker.getSymbolAtLocation(spec)?.declarations?.[0]?.getSourceFile();
+      if (target) facts.held.add(target);
+    }
+  }
+  const seenFrom = [];
   const visit = (node) => {
+    if (ts.isTypeOfExpression(node)) {
+      const tested = checker.getTypeAtLocation(node.expression);
+      if (tested.isUnion()) facts.testedKinds.add(kindsKey(tested.types));
+      // The name's own type too: by the test, an earlier one may have narrowed it.
+      const name = checker.getSymbolAtLocation(node.expression);
+      const declared = name?.valueDeclaration ? checker.getTypeOfSymbolAtLocation(name, name.valueDeclaration) : null;
+      if (declared?.isUnion()) facts.testedKinds.add(kindsKey(declared.types));
+    }
+    if (ts.isTypeAliasDeclaration(node) && !node.typeParameters && ts.isUnionTypeNode(node.type) && ts.isSourceFile(node.parent)) {
+      const types = taggedShapes(checker.getTypeFromTypeNode(node.type), checker);
+      if (types) unions.push({ decl: node, types });
+    }
     // A named object type that holds only data, which an unnamed one of the same fields can go by.
     const members = ts.isInterfaceDeclaration(node) && !node.heritageClauses ? node.members
       : ts.isTypeAliasDeclaration(node) && ts.isTypeLiteralNode(node.type) ? node.type.members : null;
@@ -199,12 +361,50 @@ function factsOf(program) {
         exported: !!node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword),
       });
     }
+    if (ts.isTypeLiteralNode(node) && !ts.isTypeAliasDeclaration(node.parent)) literals.add(node);
+    if (ts.isObjectLiteralExpression(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
+      seenFrom.push([checker.getContextualType(node), node.getSourceFile()]);
+    } else if (ts.isPropertyAccessExpression(node) || ts.isCallExpression(node) || ts.isParameter(node)) {
+      seenFrom.push([checker.getTypeAtLocation(node), node.getSourceFile()]);
+      if (ts.isCallExpression(node)) seenFrom.push([checker.getTypeAtLocation(node.expression), node.getSourceFile()]);
+    }
+    if (ts.isObjectLiteralExpression(node)) {
+      const made = checker.getContextualType(node);
+      for (const type of made?.isUnion() ? made.types : made ? [made] : []) if (type.symbol) facts.literalMade.add(type.symbol);
+    }
+    // An interface an object literal with getters is made for stays an interface, which a class written for the literal implements.
+    if (ts.isObjectLiteralExpression(node) && node.properties.some((p) => ts.isGetAccessor(p) || ts.isSetAccessor(p))) {
+      const wanted = checker.getContextualType(node);
+      const symbol = wanted ? checker.getNonNullableType(wanted).getSymbol() : null;
+      const decl = symbol?.declarations?.[0];
+      if (decl && !decl.getSourceFile().isDeclarationFile
+        && (ts.isInterfaceDeclaration(decl) || (ts.isTypeLiteralNode(decl) && ts.isTypeAliasDeclaration(decl.parent)))) {
+        facts.literalTargets.add(symbol);
+        facts.implemented.add(symbol);
+      }
+    }
     // A shape taken with fields left out, wherever that is.
     if (ts.isTypeReferenceNode(node) && node.typeArguments?.length === 1 && node.typeName.getText() === 'Partial') {
       facts.partial.add(checker.getTypeFromTypeNode(node.typeArguments[0]));
     }
     if (ts.isHeritageClause(node) && node.token === ts.SyntaxKind.ImplementsKeyword) {
       for (const type of node.types) facts.implemented.add(aliased(checker, checker.getSymbolAtLocation(type.expression)));
+    }
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+      const callee = aliased(checker, checker.getSymbolAtLocation(node.expression))?.valueDeclaration;
+      if (callee) facts.called.add(callee);
+    }
+    // What is handed to a slot typed by an unnamed shape, by the shape.
+    if (ts.isExpression(node) && node.parent && ((ts.isCallExpression(node.parent) && node.parent.arguments.includes(node))
+      || (ts.isPropertyAssignment(node.parent) && node.parent.initializer === node))) {
+      const wanted = checker.getContextualType(node);
+      const shape = wanted && checker.getNonNullableType(wanted).getSymbol()?.declarations?.[0];
+      if (shape && ts.isTypeLiteralNode(shape) && !ts.isTypeAliasDeclaration(shape.parent)) {
+        if (!facts.given.has(shape)) facts.given.set(shape, new Set());
+        // An object a file outside the port writes for the shape is not one the port has to hold.
+        if (!ts.isObjectLiteralExpression(node)) facts.given.get(shape).add(checker.getNonNullableType(checker.getTypeAtLocation(node)));
+        else if (roots.has(node.getSourceFile().fileName)) facts.given.get(shape).add(null);
+      }
     }
     if (ts.isIdentifier(node)) {
       const named = enumValue(node, checker);
@@ -228,13 +428,77 @@ function factsOf(program) {
     ts.forEachChild(node, visit);
   };
   for (const file of program.getSourceFiles()) {
-    if (!file.isDeclarationFile && !program.isSourceFileFromExternalLibrary(file)) visit(file);
+    if (file.isDeclarationFile || program.isSourceFileFromExternalLibrary(file)) continue;
+    visit(file);
+    // A project with a Box of its own, which any file may come to name beside the runtime's.
+    facts.ownsBox ||= file.statements.some((statement) => statement.name?.text === 'Box');
   }
+  mergeUnions(unions, facts, checker);
+  shareShapes(seenFrom, literals, roots, facts, checker);
   projectFacts.set(program, facts);
   return facts;
 }
 
-export function createProgram(fileNames) {
+// What an unnamed object type holds, as text two declarations of the same fields share.
+function shapeSignature(type, checker) {
+  if (!['__type', '__object'].includes(type.getSymbol()?.name) || type.getCallSignatures().length) return null;
+  const signature = type.getProperties().map((property) => `${property.name}${property.flags & ts.SymbolFlags.Optional ? '?' : ''}:`
+    + checker.typeToString(checker.getTypeOfSymbol(property))).sort().join(';');
+  return signature && signature !== 'x:number;y:number' ? signature : null;
+}
+
+// An unnamed object type one file declares and another makes or reads goes by one class both can name.
+function shareShapes(seenFrom, literals, ported, facts, checker) {
+  const taken = new Set();
+  const capital = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+  const nameFor = (decl) => {
+    let part = null;
+    let owner = '';
+    for (let current = decl.parent; current && !owner; current = current.parent) {
+      const name = current.name && ts.isIdentifier(current.name) ? current.name.text : null;
+      if (!name) continue;
+      if (part === null && !ts.isInterfaceDeclaration(current) && !ts.isTypeAliasDeclaration(current) && !ts.isClassDeclaration(current)) part = name;
+      else owner = name;
+    }
+    const base = capital(owner) + capital(part ?? 'Shape');
+    let name = base;
+    for (let i = 2; taken.has(name); i++) name = `${base}${i}`;
+    taken.add(name);
+    return name;
+  };
+  const visited = new Set();
+  const dig = (type, file, depth) => {
+    if (!type || depth > 3) return;
+    const bare = checker.getNonNullableType(type);
+    if (bare.isUnion()) return bare.types.forEach((part) => dig(part, file, depth + 1));
+    for (const inner of checker.getTypeArguments(bare) ?? []) dig(inner, file, depth + 1);
+    for (const signature of bare.getCallSignatures()) {
+      dig(signature.getReturnType(), file, depth + 1);
+      for (const parameter of signature.getParameters()) dig(checker.getTypeOfSymbol(parameter), file, depth + 1);
+    }
+    const decl = bare.getSymbol()?.declarations?.[0];
+    // What a ported type holds in its fields is seen with it.
+    if (decl && ported.has(decl.getSourceFile().fileName) && !bare.isClass() && !visited.has(`${bare.id} ${file.fileName}`)) {
+      visited.add(`${bare.id} ${file.fileName}`);
+      for (const property of bare.getProperties()) dig(checker.getTypeOfSymbol(property), file, depth + 1);
+    }
+    if (!decl || !literals.has(decl) || decl.getSourceFile() === file || !ported.has(decl.getSourceFile().fileName)) return;
+    const signature = shapeSignature(bare, checker);
+    if (signature && !facts.sharedShapes.has(signature)) facts.sharedShapes.set(signature, { name: nameFor(decl), file: decl.getSourceFile() });
+  };
+  for (const [type, file] of seenFrom) dig(type, file, 0);
+}
+
+// The import aliases a project's own tsconfig declares, as absolute paths.
+function projectPaths(sourceDir) {
+  const config = ts.findConfigFile(sourceDir, ts.sys.fileExists);
+  if (!config) return {};
+  const options = ts.parseJsonConfigFileContent(ts.readConfigFile(config, ts.sys.readFile).config ?? {}, ts.sys, path.dirname(config)).options;
+  const base = options.baseUrl ?? path.dirname(config);
+  return Object.fromEntries(Object.entries(options.paths ?? {}).map(([alias, targets]) => [alias, targets.map((target) => path.resolve(base, target))]));
+}
+
+export function createProgram(fileNames, paths = {}) {
   const options = {
     target: ts.ScriptTarget.ESNext,
     module: ts.ModuleKind.ESNext,
@@ -246,12 +510,12 @@ export function createProgram(fileNames) {
     noImplicitAny: false,
     skipLibCheck: true,
     noEmit: true,
-    lib: ['lib.esnext.d.ts', 'lib.dom.d.ts'],
+    lib: ['lib.esnext.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'],
     baseUrl: TOOLS_DIR,
     paths: { 'pixi.js': [PIXI_TYPES], 'pixi-filters': [FILTERS_TYPES], 'pixi-filters/*': [FILTERS_TYPES], '@pixi/sound': [SOUND_TYPES], '@pixi/ui': [UI_TYPES],
-      'typed-signals': [SIGNALS_TYPES], gsap: [GSAP_TYPES], 'gsap/CustomEase': [path.join(TOOLS_DIR, 'types/gsap-custom-ease.d.ts')],
+      'typed-signals': [SIGNALS_TYPES], 'jsonc-parser': [path.join(TOOLS_DIR, 'types/jsonc-parser.d.ts')], gsap: [GSAP_TYPES], 'gsap/CustomEase': [path.join(TOOLS_DIR, 'types/gsap-custom-ease.d.ts')],
       'gsap/*': [GSAP_TYPES], '@esotericsoftware/spine-pixi-v8': [path.join(SPINE_TYPES, 'spine-pixi-v8.d.ts')],
-      '@esotericsoftware/spine-core': [path.join(SPINE_TYPES, 'core/index.d.ts')] },
+      '@esotericsoftware/spine-core': [path.join(SPINE_TYPES, 'core/index.d.ts')], ...paths },
     typeRoots: [path.join(TOOLS_DIR, 'node_modules/@types')],
     types: [],
   };
@@ -283,6 +547,8 @@ class Porter {
     this.libPath = libPath;
     this.diagnostics = [];
     this.boxed = new Set();
+    // Variables whose own first value holds a function that reads them.
+    this.selfMade = new Set();
     this.intSymbols = new Set();
     this.pixiImports = new Set();
     this.spineImports = new Set();
@@ -324,6 +590,11 @@ class Porter {
     this.namedShapes = new Set();
     this.projectShapes = new Map();
     this.importedNames = new Set();
+    this.jsonImports = new Map();
+    this.assetImports = new Map();
+    this.textImports = new Map();
+    this.shapeReaders = new Map();
+    this.data = [];
     this.localImports = new Map();
     this.facts = factsOf(program);
     // Callbacks written out as loop bodies, where `return` moves on to the next item.
@@ -331,6 +602,7 @@ class Porter {
     // Whether each value typed `any` is a Json.
     this.jsonNodes = new Map();
     this.anyParameters = new Map();
+    this.libraryAliases = new Map();
     this.anyFields = new Map();
     // What to write for a jump to a label, after a statement a jump leaves, and around what a jump skips.
     this.labelJumps = new Map();
@@ -361,8 +633,9 @@ class Porter {
   typeHint(node) {
     for (let current = node.parent; current; current = current.parent) {
       if ((ts.isParameter(current) || ts.isPropertyDeclaration(current) || ts.isPropertySignature(current)
-        || ts.isVariableDeclaration(current) || ts.isTypeAliasDeclaration(current)) && ts.isIdentifier(current.name)) {
-        return current.name.text.replace(/^_+/, '');
+        || ts.isVariableDeclaration(current) || ts.isTypeAliasDeclaration(current))
+        && (ts.isIdentifier(current.name) || ts.isPrivateIdentifier(current.name))) {
+        return current.name.text.replace(/^[_#]+/, '');
       }
     }
     return 'item';
@@ -380,7 +653,8 @@ class Porter {
   }
 
   fieldLine(name, type, indent = '    ') {
-    if (type === 'f64' || type === 'bool' || type === 'string' || type.endsWith('?') || type.startsWith('Array<')) {
+    const answersNull = type.includes('=>') && !type.endsWith(')?');
+    if (type === 'f64' || type === 'bool' || type === 'string' || type === 'Json' || (type.endsWith('?') && !answersNull) || type.startsWith('Array<')) {
       return `${indent}${name}: ${type} = ${this.defaultValue(type)};`;
     }
     return `${indent}${name}!: ${type};`;
@@ -407,7 +681,24 @@ class Porter {
   }
 
   // A field left out of an object literal reads as NaN, false or null.
+  // The names of the project's aliases that are a Json here, where a missing one is the undefined Json.
+  get jsonAliases() {
+    if (!this.facts.jsonAliases) {
+      this.facts.jsonAliases = new Set();
+      for (const file of this.program.getSourceFiles()) {
+        if (!this.isOwnFile(file)) continue;
+        for (const statement of file.statements) {
+          if (ts.isTypeAliasDeclaration(statement) && !statement.typeParameters
+            && this.namesJson(this.checker.getTypeAtLocation(statement.name))) this.facts.jsonAliases.add(statement.name.text);
+        }
+      }
+    }
+    return this.facts.jsonAliases;
+  }
+
   optionalFieldLine(name, type, indent = '    ') {
+    if (type === 'Json') return `${indent}${name}: Json = Json.UNDEFINED;`;
+    if (this.jsonAliases.has(type)) return `${indent}${name}: ${type} = Json.UNDEFINED;`;
     if (type === 'f64') return `${indent}${name}: f64 = NaN;`;
     if (type === 'bool') return `${indent}${name}: bool = false;`;
     return `${indent}${name}: ${this.nullable(type)} = null;`;
@@ -431,7 +722,7 @@ class Porter {
     if (this.projectShapes.has(type)) return this.projectShapes.get(type);
     const fields = type.getProperties();
     const optional = (property) => !!(property.flags & ts.SymbolFlags.Optional);
-    const found = this.facts.dataShapes.find((shape) => (shape.exported || shape.file === this.sf)
+    const found = this.facts.dataShapes.find((shape) => (shape.exported || shape.file === this.sf) && this.facts.held.has(shape.file)
       && shape.type.getProperties().length === fields.length
       && fields.every((field) => { const other = shape.type.getProperty(field.name); return other && optional(other) === optional(field); })
       && this.checker.isTypeAssignableTo(type, shape.type) && this.checker.isTypeAssignableTo(shape.type, type)) ?? null;
@@ -441,10 +732,30 @@ class Porter {
 
   // The class standing in for an object literal's shape; `named` gives it a type alias's name.
   classForShape(type, hint, at, named = null) {
+    // A shape Pixi declares is the library's class for it, whatever shape of the project has the same fields.
+    const declared = type.getSymbol()?.declarations?.[0];
+    const library = !named && declared && !this.isOwnFile(declared.getSourceFile())
+      ? LIBRARY_SHAPES.get(type.getProperties().map((property) => property.name).sort().join(',')) : null;
+    if (library) {
+      this.usePixi(library);
+      return library;
+    }
     const project = named ? null : this.projectShape(type);
+    if (project && this.isLibraryPoint(project.type.aliasSymbol ?? project.type.getSymbol())) {
+      this.usePixi('Point');
+      return 'Point';
+    }
     if (project) {
       this.useLocal(project.name, project.file);
       return project.name;
+    }
+    if (!named) {
+      for (const group of new Set(this.facts.merged.values())) {
+        if (!group.types.some((member) => type.getProperties().every((property) => member.getProperty(property.name))
+          && this.checker.isTypeAssignableTo(type, member))) continue;
+        this.useLocal(group.name, group.file);
+        return group.name;
+      }
     }
     const known = LIBRARY_SHAPES.get(type.getProperties().map((property) => property.name).sort().join(','))
       ?? this.stateAnimationsShape(type, at);
@@ -452,10 +763,15 @@ class Porter {
       this.usePixi(known);
       return known;
     }
+    const shared = named ? null : this.facts.sharedShapes.get(shapeSignature(type, this.checker)) ?? null;
+    if (shared && shared.file !== this.sf) {
+      this.useLocal(shared.name, shared.file);
+      return shared.name;
+    }
     const fields = type.getProperties().map((property) => {
       const optional = !!(property.flags & ts.SymbolFlags.Optional);
       const declared = this.checker.getTypeOfSymbolAtLocation(property, at);
-      const fieldType = this.typeName(optional ? this.checker.getNonNullableType(declared) : declared, at, true, property.name)
+      const fieldType = this.typeName(optional && !this.isLoose(declared) ? this.checker.getNonNullableType(declared) : declared, at, true, property.name)
         ?? this.shapeFieldType(property);
       // Taken with fields left out, a number left out reads as missing.
       const start = named ? this.shapeStart(property)?.text ?? (fieldType === 'f64' && this.facts.partial.has(type) ? 'NaN' : null) : null;
@@ -466,11 +782,12 @@ class Porter {
       this.usePixi('Point');
       return 'Point';
     }
-    const key = fields.map((field) => `${field.name}${field.optional ? '?' : ''}:${field.type}`).join(';');
+    const key = shared ? `shared ${shared.name}` : fields.map((field) => `${field.name}${field.optional ? '?' : ''}:${field.type}`).join(';');
     if (!this.shapeClasses.has(key)) {
-      const name = named?.name ?? this.uniqueClassName(hint);
+      const name = shared?.name ?? named?.name ?? this.uniqueClassName(hint);
+      this.takenNames.add(name);
       this.shapeClasses.set(key, name);
-      this.shapes.push({ name, fields, exported: !!named?.exported });
+      this.shapes.push({ name, fields, exported: !!named?.exported || !!shared });
     }
     return this.shapeClasses.get(key);
   }
@@ -507,6 +824,13 @@ class Porter {
   useRive(module, name) {
     if (!this.riveImports.has(module)) this.riveImports.set(module, new Set());
     this.riveImports.get(module).add(name);
+  }
+
+  // The runtime's Box, under another name where the project has a Box of its own.
+  useBox() {
+    const clash = this.facts.ownsBox;
+    this.useRive('rive/box', clash ? 'Box as ValueBox' : 'Box');
+    return clash ? 'ValueBox' : 'Box';
   }
 
   usePixi(name) {
@@ -569,6 +893,9 @@ class Porter {
           const declFn = this.enclosingFunction(symbol.valueDeclaration);
           const useFn = this.enclosingFunction(node);
           if (declFn !== useFn && (!ts.isSourceFile(declFn) || declFn === this.entryFn)) captured.add(symbol);
+          const made = symbol.valueDeclaration;
+          if (declFn !== useFn && ts.isVariableDeclaration(made) && made.initializer && node.pos >= made.initializer.pos
+            && node.end <= made.initializer.end && !this.entryVars.has(symbol)) this.selfMade.add(symbol);
           if (this.isWrite(node)) {
             const loop = this.loopOf(symbol);
             const inHeader = loop && loop.incrementor && node.pos >= loop.incrementor.pos && node.end <= loop.incrementor.end;
@@ -585,6 +912,7 @@ class Porter {
       ts.forEachChild(node, visit);
     };
     visit(this.sf);
+    for (const symbol of this.selfMade) this.boxed.add(symbol);
     for (const symbol of captured) {
       if (!written.has(symbol)) continue;
       if (this.entryVars.has(symbol)) this.fields.set(symbol, null);
@@ -667,7 +995,11 @@ class Porter {
     if (flags & ts.TypeFlags.StringLike) return 'string';
     if (flags & ts.TypeFlags.BooleanLike) return 'bool';
     if (flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined)) return 'void';
-    if (flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Null | ts.TypeFlags.Never)) return null;
+    if (flags & (ts.TypeFlags.Any | ts.TypeFlags.Null | ts.TypeFlags.Never)) return null;
+    if (this.namesJson(type)) {
+      if (register) this.usePixi('Json');
+      return 'Json';
+    }
     if (flags & ts.TypeFlags.TypeParameter) return this.primitiveConstraint(type) ?? type.symbol?.name ?? null;
     if (flags & ts.TypeFlags.IndexedAccess) {
       const constraint = checker.getBaseConstraintOfType(type);
@@ -676,15 +1008,22 @@ class Porter {
     if (type.isUnion()) {
       const parts = type.types.filter((t) => !(t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)));
       const nullable = parts.length !== type.types.length;
+      if (parts.every((t) => t.flags & ts.TypeFlags.Object)) {
+        // A union that may be missing is flattened; what it was written as still carries the name.
+        const written = type.aliasSymbol || !type.origin?.isUnion() ? type
+          : type.origin.types.find((t) => !(t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined))) ?? type;
+        const hand = this.handNamed(written, register);
+        if (hand) return nullable ? this.nullable(hand) : hand;
+      }
       let names = [...new Set(parts.map((t) => this.typeName(t, at, register, hint)))];
       // Code that takes a list of numbers or a typed array of them takes the list here.
       if (names.includes('Array<f64>') && names.every((name) => name === 'Array<f64>' || TYPED_ARRAYS.has(name))) names = ['Array<f64>'];
       if (names.length > 1 && !names.includes(null)) {
         const shared = this.sharedBase(parts);
-        const name = shared ? this.typeName(shared, at, register, hint) : null;
+        const name = shared ? this.typeName(shared, at, register, hint) : this.handNamed(type, register);
         return name && nullable ? this.nullable(name) : name;
       }
-      if (names.length !== 1 || names[0] === null) return null;
+      if (names.length !== 1 || names[0] === null) return this.handNamed(type, register);
       // A missing number is NaN and a missing flag is false.
       if (!nullable || names[0] === 'f64' || names[0] === 'bool') return names[0];
       return this.nullable(names[0]);
@@ -692,6 +1031,22 @@ class Porter {
     if (checker.isArrayType(type)) {
       const element = this.typeName(checker.getTypeArguments(type)[0], at, register, hint.replace(/s$/, ''));
       return element ? `Array<${element}>` : null;
+    }
+    // A tuple of one type is a list of it.
+    if (checker.isTupleType(type)) {
+      const elements = checker.getTypeArguments(type).map((t) => this.typeName(t, at, register, hint));
+      if (elements.includes(null)) return null;
+      if (new Set(elements).size === 1) return `Array<${elements[0]}>`;
+      // A tuple of two or three types is the library's class with a field for each place.
+      const holder = TUPLE_CLASSES[elements.length];
+      if (!holder) return null;
+      if (register) this.usePixi(holder);
+      return `${holder}<${elements.join(', ')}>`;
+    }
+    const merged = this.facts.merged.get(type.getSymbol()?.declarations?.[0]);
+    if (merged) {
+      if (register) this.useLocal(merged.name, merged.file);
+      return merged.name;
     }
     const signatures = type.getCallSignatures();
     if (signatures.length === 1 && !type.getProperties().length) {
@@ -709,8 +1064,14 @@ class Porter {
       if (made && register) this.usePixi('Class');
       return made ? `Class<${made}>` : null;
     }
+    const hand = this.handNamed(type, register);
+    if (hand) return hand;
     const dict = this.dictValue(type, at, register);
     if (dict) return `Dict<${dict}>`;
+    // Shapes taken together are one shape with the fields of each.
+    if (type.isIntersection() && !type.aliasSymbol) {
+      return register && type.types.every((t) => this.isOwnShape(t) && !this.isClassType(t)) ? this.classForShape(type, hint, at) : null;
+    }
     const symbol = type.aliasSymbol ?? type.getSymbol();
     if (this.isSpine(symbol)) {
       if (register) this.spineImports.add(symbol.name);
@@ -747,12 +1108,22 @@ class Porter {
         return element ? `Array<${element}>` : null;
       }
       if (TYPED_ARRAYS.has(name) && file?.isDeclarationFile) return name;
+      if (REGEX_TYPES.has(name) && file?.isDeclarationFile) {
+        if (register && name === 'RegExp') this.usePixi('Pattern');
+        return REGEX_TYPES.get(name);
+      }
       if (BOXED.has(name) && file?.isDeclarationFile) return BOXED.get(name);
+      if (READ_ONLY.has(name) && file?.isDeclarationFile) name = READ_ONLY.get(name);
+      if (HELD_WEAKLY.has(name) && file?.isDeclarationFile) name = HELD_WEAKLY.get(name);
       if ((name === 'Map' || name === 'Set') && file?.isDeclarationFile) {
         const args = checker.getTypeArguments(type).map((t) => this.typeName(t, at, register));
         return args.length > 0 && args.every(Boolean) ? `${name}<${args.join(', ')}>` : null;
       }
       if (file && this.isOwnFile(file)) {
+        if (this.isLibraryPoint(symbol)) {
+          if (register) this.usePixi('Point');
+          return 'Point';
+        }
         if (file !== this.sf) {
           if (!(ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Export)) return null;
           if (register) this.useLocal(name, file);
@@ -761,6 +1132,48 @@ class Porter {
       }
     }
     return null;
+  }
+
+  isRegExp(node) {
+    return this.checker.getTypeAtLocation(node).getSymbol()?.name === 'RegExp';
+  }
+
+  isClassType(type) {
+    return !!(type.getSymbol()?.flags & ts.SymbolFlags.Class);
+  }
+
+  // `type X = A & B` is a class with the fields of both, which extends the one of them that is a class.
+  emitIntersection(node) {
+    const type = this.checker.getTypeFromTypeNode(node.type);
+    // An event of the page is the library's class for it.
+    const isClass = (t) => this.isClassType(t) || (DOM_EVENTS.has(t.getSymbol()?.name) && !this.isOwnShape(t));
+    const classes = type.isIntersection() ? type.types.filter(isClass) : [];
+    const base = classes.length === 1 ? this.typeName(classes[0], node) : null;
+    const fields = type.getProperties().filter((property) => !classes[0]?.getProperty(property.name)).map((property) => {
+      const optional = !!(property.flags & ts.SymbolFlags.Optional);
+      const declared = this.checker.getTypeOfSymbolAtLocation(property, node);
+      return { name: property.name, optional, type: this.typeName(optional && !this.isLoose(declared) ? this.checker.getNonNullableType(declared) : declared, node, true, property.name) };
+    });
+    const exported = node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ? 'export ' : '';
+    // Parts that only narrow the fields of one named part leave that part.
+    const whole = type.isIntersection() ? type.types.find((t) => t.getProperties().length === type.getProperties().length && this.typeName(t, node, false)) : null;
+    if (whole) return `${exported}type ${node.name.text} = ${this.typeName(whole, node)};`;
+    if (!type.isIntersection() || classes.length > 1 || (classes.length && !base) || fields.some((field) => !field.type)) {
+      const standIn = this.standIn(type, node.type);
+      this.report(node.type, `'${node.type.getText(this.sf)}' has no AnimaScript equivalent; took '${standIn}', name the type`, true);
+      return `${exported}type ${node.name.text} = ${standIn};`;
+    }
+    const indent = this.indentOf(node) + ' '.repeat(this.unit);
+    const lines = fields.map((f) => (f.optional ? this.optionalFieldLine(f.name, f.type, indent) : this.fieldLine(f.name, f.type, indent)));
+    return `${exported}class ${node.name.text}${base ? ` extends ${base}` : ''} {\n${lines.join('\n')}\n${this.indentOf(node)}}`;
+  }
+
+  // Whether a type is one the code must test before it reads: `unknown`, or a named or keyed type that isLoose.
+  namesJson(type) {
+    if (type.flags & ts.TypeFlags.Unknown) return true;
+    const own = (symbol) => !!symbol?.declarations?.some((d) => this.isOwnFile(d.getSourceFile()));
+    if (type.isUnion()) return (own(type.aliasSymbol) && this.isLoose(type)) || isShapeChoice(type, this.checker, this.facts);
+    return !!(type.flags & ts.TypeFlags.Object) && this.isLoose(type);
   }
 
   // The project's own enum of numbers a value belongs to, which it stays here.
@@ -803,13 +1216,27 @@ class Porter {
   sharedBase(types) {
     const chain = (type) => {
       const out = [];
-      for (let current = type; current && !out.includes(current); current = current.isClassOrInterface() ? this.checker.getBaseTypes(current)[0] : null) {
+      // A generic class written with its arguments has its bases on the class it is made from.
+      const made = (t) => t.target ?? t;
+      for (let current = type; current && !out.includes(current); current = made(current).isClassOrInterface() ? this.checker.getBaseTypes(made(current))[0] : null) {
         out.push(current);
       }
       return out;
     };
     const chains = types.map(chain);
-    return chains[0].slice(1).find((base) => chains.every((other) => other.includes(base))) ?? null;
+    // A generic base is one type for each class that extends it, so bases are matched by their declaration.
+    const same = (a, b) => a === b || (!!a.getSymbol() && a.getSymbol() === b.getSymbol());
+    return chains[0].find((base) => chains.every((other) => other.some((own) => same(own, base)))) ?? null;
+  }
+
+  // A type a file left to a person names goes by that name, which the file written by hand declares.
+  handNamed(type, register) {
+    const alias = type.aliasSymbol?.declarations?.[0];
+    const file = alias?.getSourceFile();
+    if (!alias || alias.typeParameters || !this.facts.held.has(file) || this.program.getRootFileNames().includes(file.fileName)) return null;
+    if (!(ts.getCombinedModifierFlags(alias) & ts.ModifierFlags.Export)) return null;
+    if (register) this.useLocal(type.aliasSymbol.name, file);
+    return type.aliasSymbol.name;
   }
 
   // A type parameter held to text or to numbers is that type here.
@@ -837,6 +1264,25 @@ class Porter {
 
   dictValue(type, at, register = true) {
     if (type.isUnion() || this.checker.isArrayType(type)) return null;
+    if (['Partial', 'Readonly', 'Required'].includes(type.aliasSymbol?.name) && type.aliasTypeArguments?.length === 1) {
+      return this.dictValue(type.aliasTypeArguments[0], at, register);
+    }
+    // A type the project names for a Record is that Record.
+    const named = type.aliasSymbol?.declarations?.[0];
+    let written = named && ts.isTypeAliasDeclaration(named) && !named.typeParameters ? named.type : null;
+    while (written && ts.isTypeReferenceNode(written) && ['Partial', 'Readonly', 'Required'].includes(written.typeName.getText())
+      && written.typeArguments?.length === 1) [written] = written.typeArguments;
+    if (written && ts.isTypeReferenceNode(written) && written.typeName.getText() === 'Record' && written.typeArguments?.length === 2) {
+      const value = this.typeName(this.checker.getTypeFromTypeNode(written.typeArguments[1]), at, register);
+      if (value && register) this.usePixi('Dict');
+      if (value) return value;
+    }
+    // So is one written out as a value for each key of a set of names.
+    if (written && ts.isMappedTypeNode(written) && written.type && !written.nameType) {
+      const value = this.typeName(this.checker.getTypeFromTypeNode(written.type), at, register);
+      if (value && register) this.usePixi('Dict');
+      if (value) return value;
+    }
     if (type.aliasSymbol?.name === 'Record' && type.aliasTypeArguments?.length === 2) {
       const value = this.typeName(type.aliasTypeArguments[1], at, register);
       if (value && register) this.usePixi('Dict');
@@ -903,7 +1349,8 @@ class Porter {
     const classOf = (p) => {
       const type = this.checker.getNonNullableType(this.checker.getTypeAtLocation(p.expression));
       const symbol = type.aliasSymbol?.name === 'Partial' ? type.aliasTypeArguments[0].getSymbol() : type.getSymbol();
-      return symbol && libMerges().has(symbol.name) && symbol.declarations?.some((d) => d.getSourceFile().isDeclarationFile) ? symbol.name : null;
+      const name = symbol ? TYPE_NAMES.get(symbol.name) ?? symbol.name : null;
+      return name && libMerges().has(name) && symbol.declarations?.some((d) => d.getSourceFile().isDeclarationFile) ? name : null;
     };
     const name = classOf(spreads[0]);
     if (!name || spreads.some((p) => classOf(p) !== name)) return null;
@@ -923,28 +1370,135 @@ class Porter {
     return parts.slice(1).reduce((merged, part) => `${name}.merge(${merged}, ${part})`, parts[0]);
   }
 
+  // The interface an object literal with getters is made for; a class is written for the literal, since only a class has getters.
+  literalTarget(node) {
+    const wanted = this.checker.getContextualType(node);
+    const symbol = wanted ? this.checker.getNonNullableType(wanted).getSymbol() : null;
+    return symbol && this.facts.literalTargets.has(symbol) ? symbol : null;
+  }
+
+  // An object literal as an instance of a class written for it: what it sets is a field handed to the constructor, as is
+  // each variable its methods and getters read from around it.
+  emitLiteralClass(node, target) {
+    const members = node.properties;
+    const plain = (p) => (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && ts.isIdentifier(p.name);
+    const coded = (p) => (ts.isMethodDeclaration(p) || ts.isGetAccessor(p) || ts.isSetAccessor(p)) && ts.isIdentifier(p.name);
+    const type = this.checker.getDeclaredTypeOfSymbol(target);
+    const fields = [];
+    const captured = new Map();
+    const visit = (child) => {
+      if (ts.isIdentifier(child) && ts.isExpression(child) && !this.isDeclarationName(child)) {
+        const symbol = this.checker.getSymbolAtLocation(child);
+        const decl = symbol?.valueDeclaration;
+        const local = decl && (ts.isVariableDeclaration(decl) || ts.isParameter(decl)) && !ts.isSourceFile(this.enclosingFunction(decl))
+          && (decl.pos < node.pos || decl.end > node.end);
+        if (local && !captured.has(symbol)) captured.set(symbol, this.typeName(this.checker.getTypeOfSymbolAtLocation(symbol, child), child, true, symbol.name));
+      }
+      ts.forEachChild(child, visit);
+    };
+    for (const member of members) {
+      if (coded(member)) visit(member);
+      else if (plain(member)) {
+        const property = type.getProperty(member.name.text);
+        const declared = property ? this.checker.getTypeOfSymbolAtLocation(property, node) : null;
+        fields.push({ name: member.name.text, type: (declared ? this.typeName(declared, node, true, member.name.text) : null)
+          ?? this.expressionType(ts.isPropertyAssignment(member) ? member.initializer : member.name, member.name.text),
+        value: ts.isPropertyAssignment(member) ? this.emit(member.initializer) : this.emit(member.name) });
+      }
+    }
+    if (!members.every((p) => plain(p) || coded(p)) || fields.some((field) => !field.type) || [...captured.values()].includes(null)) {
+      this.report(node, 'an object with getters has no mechanical port; write a class for it', true);
+      return null;
+    }
+    const decl = target.declarations[0];
+    const targetName = (ts.isTypeLiteralNode(decl) ? decl.parent : decl).name.text;
+    const name = this.uniqueClassName(`${targetName}Object`);
+    for (const [symbol, kind] of captured) {
+      // A variable the object writes is boxed, and the object holds the box.
+      fields.push({ name: symbol.name, type: this.boxed.has(symbol) ? `${this.useBox()}<${kind}>` : kind, value: symbol.name });
+    }
+    const before = this.literalCaptures;
+    this.literalCaptures = captured;
+    const methods = members.filter(coded).map((member) => this.emitMethodDeclaration(member, true).split('\n')
+      .map((line, index) => `    ${index && line.startsWith(this.indentOf(member)) ? line.slice(this.indentOf(member).length) : line}`).join('\n'));
+    this.literalCaptures = before;
+    const heritage = this.isBaseInterface(target) ? 'extends' : 'implements';
+    this.useLocal(targetName, decl.getSourceFile());
+    this.generated.push([
+      `class ${name} ${heritage} ${targetName} {`,
+      ...fields.map((field) => `    ${field.name}: ${field.type};`),
+      ...(fields.length ? [`    constructor(${fields.map((field) => `${field.name}: ${field.type}`).join(', ')}) {`,
+        ...(heritage === 'extends' ? ['        super();'] : []),
+        ...fields.map((field) => `        this.${field.name} = ${field.name};`), '    }'] : []),
+      ...methods,
+      '}',
+    ].join('\n'));
+    return `new ${name}(${fields.map((field) => field.value).join(', ')})`;
+  }
+
+  // The type a literal is declared to have where it is handed to a generic: the parameter's own type, with what a type
+  // parameter must be standing for it, before TypeScript infers the parameter from the literal itself.
+  declaredContext(node) {
+    const parent = node.parent;
+    const settled = (type) => {
+      const bare = type ? this.checker.getNonNullableType(type) : null;
+      return bare && bare.flags & ts.TypeFlags.TypeParameter ? this.checker.getBaseConstraintOfType(bare) ?? null : bare;
+    };
+    if (ts.isPropertyAssignment(parent) && parent.initializer === node && ts.isObjectLiteralExpression(parent.parent) && ts.isIdentifier(parent.name)) {
+      const outer = this.declaredContext(parent.parent);
+      const property = outer?.getProperty(parent.name.text);
+      if (property) return settled(this.checker.getTypeOfSymbol(property));
+      return outer ? settled(this.checker.getIndexInfoOfType(outer, ts.IndexKind.String)?.type) : null;
+    }
+    if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(node)) {
+      const param = this.checker.getResolvedSignature(parent)?.declaration?.parameters?.[parent.arguments.indexOf(node)];
+      return param?.type ? settled(this.checker.getTypeFromTypeNode(param.type)) : null;
+    }
+    return null;
+  }
+
+  isFreeze(node) {
+    return ts.isCallExpression(node) && node.expression.getText(this.sf) === 'Object.freeze' && node.arguments.length === 1;
+  }
+
   emitObjectLiteral(node) {
+    const target = this.literalTarget(node);
+    const made = target ? this.emitLiteralClass(node, target) : null;
+    if (made) return made;
     const own = this.dictValue(this.checker.getTypeAtLocation(node), node);
     if (own && node.properties.some((p) => ts.isSpreadAssignment(p))) return this.emitDictCopy(node, own);
     const merged = this.emitMergedOptions(node) ?? this.emitMergedLiteral(node);
     if (merged) return merged;
     let type = own ? `Dict<${own}>` : null;
-    if (ts.isVariableDeclaration(node.parent) && node.parent.initializer === node && ts.isIdentifier(node.parent.name)) {
-      type = this.inferredDict(this.checker.getSymbolAtLocation(node.parent.name)) ?? type;
+    const frozen = this.isFreeze(node.parent) ? node.parent : node;
+    const holder = frozen.parent;
+    if (ts.isVariableDeclaration(holder) && holder.initializer === frozen && ts.isIdentifier(holder.name)) {
+      type = this.inferredDict(this.checker.getSymbolAtLocation(holder.name)) ?? type;
+      const value = !type && holder.type ? this.dictValue(this.checker.getTypeFromTypeNode(holder.type), node) : null;
+      if (value) type = `Dict<${value}>`;
     }
     const contextual = this.checker.getContextualType(node);
-    if (!type && contextual) {
+    // An object of values to test is a Json, which is made where one is wanted and not here.
+    if (!type && contextual && !this.isLoose(this.checker.getNonNullableType(contextual))) {
       const value = this.dictValue(this.checker.getNonNullableType(contextual), node);
+      if (value) type = `Dict<${value}>`;
+    }
+    const declared = type ? null : this.declaredContext(node);
+    if (declared && !this.isLoose(declared)) {
+      const value = this.dictValue(declared, node);
       if (value) type = `Dict<${value}>`;
     }
     if (!type) return this.emitChildren(node);
     let code = `new ${type}()`;
+    // An entry that is awaited is set on its own line after the declaration, where AnimaScript can wait.
+    const held = ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name) && ts.isVariableStatement(node.parent.parent.parent)
+      ? node.parent.name.text : null;
     for (const property of node.properties) {
-      if (!ts.isPropertyAssignment(property) || ts.isComputedPropertyName(property.name)) {
-        this.report(property, 'this dictionary entry has no mechanical port; set it after the declaration', true);
-        continue;
+      if (held && ts.isPropertyAssignment(property) && !ts.isComputedPropertyName(property.name) && ts.isAwaitExpression(property.initializer)) {
+        this.following.push(`${held}['${property.name.text}'] = ${this.emit(property.initializer)};`);
+      } else {
+        code += this.dictEntry(property);
       }
-      code += `.set('${property.name.text}', ${this.emit(property.initializer)})`;
     }
     return code;
   }
@@ -954,23 +1508,42 @@ class Porter {
     const [first, ...rest] = node.properties;
     let code = ts.isSpreadAssignment(first) ? `${this.parenthesized(first.expression)}.copy()` : `new Dict<${value}>()`;
     for (const property of ts.isSpreadAssignment(first) ? rest : node.properties) {
-      if (ts.isSpreadAssignment(property)) code += `.setAll(${this.emit(property.expression)})`;
-      else if (ts.isPropertyAssignment(property) && !ts.isComputedPropertyName(property.name)) {
-        code += `.set('${property.name.text}', ${this.emit(property.initializer)})`;
-      } else {
-        this.report(property, 'this dictionary entry has no mechanical port; set it after the declaration', true);
-      }
+      code += ts.isSpreadAssignment(property) ? `.setAll(${this.emit(property.expression)})` : this.dictEntry(property);
     }
     return code;
+  }
+
+  dictEntry(property) {
+    if (ts.isShorthandPropertyAssignment(property)) return `.set('${property.name.text}', ${this.emit(property.name)})`;
+    if (ts.isPropertyAssignment(property) && !ts.isComputedPropertyName(property.name)) {
+      return `.set('${property.name.text}', ${this.emit(property.initializer)})`;
+    }
+    this.report(property, 'this dictionary entry has no mechanical port; set it after the declaration', true);
+    return '';
   }
 
   emitTypeReference(node) {
     const name = node.typeName.getText(this.sf);
     if (name === 'Record' && node.typeArguments?.length === 2) {
+      // An object of values the code must test is itself one.
+      if (this.isLoose(this.checker.getTypeFromTypeNode(node))) {
+        this.usePixi('Json');
+        return 'Json';
+      }
       this.usePixi('Dict');
       return `Dict<${this.emit(node.typeArguments[1])}>`;
     }
+    if ((READ_ONLY.has(name) || HELD_WEAKLY.has(name)) && node.typeArguments
+      && !this.checker.getSymbolAtLocation(node.typeName)?.declarations?.some((d) => this.isOwnFile(d.getSourceFile()))) {
+      return `${READ_ONLY.get(name) ?? HELD_WEAKLY.get(name)}<${node.typeArguments.map((t) => this.emit(t)).join(', ')}>`;
+    }
     if (['Partial', 'Required', 'Readonly'].includes(name) && node.typeArguments?.length === 1) return this.emit(node.typeArguments[0]);
+    const library = !this.checker.getSymbolAtLocation(node.typeName)?.declarations?.some((d) => this.isOwnFile(d.getSourceFile()));
+    // A class does all that a part of it does, so the part goes by the class's name.
+    if (library && (name === 'Pick' || name === 'Omit') && node.typeArguments?.length === 2 && ts.isTypeReferenceNode(node.typeArguments[0])) {
+      return this.emit(node.typeArguments[0]);
+    }
+    if (library && COMPUTED_TYPES.has(name) && node.typeArguments) return this.emitComputedType(node);
     if (name === 'ArrayLike' && node.typeArguments?.length === 1) return `Array<${this.emit(node.typeArguments[0])}>`;
     if (!node.typeArguments && BOXED.has(name) && !this.checker.getSymbolAtLocation(node.typeName)?.declarations?.some((d) => this.isOwnFile(d.getSourceFile()))) {
       return BOXED.get(name);
@@ -982,6 +1555,10 @@ class Porter {
       return this.emitChildren(node);
     }
     const own = symbol?.declarations?.some((d) => this.isOwnFile(d.getSourceFile()));
+    if (own && this.isLibraryPoint(aliased(this.checker, symbol))) {
+      this.usePixi('Point');
+      return 'Point';
+    }
     if (DOM_EVENTS.has(name) && !own) {
       this.usePixi('DomEvent');
       return 'DomEvent';
@@ -992,6 +1569,10 @@ class Porter {
     if (own && symbol.declarations.some((d) => ts.isInterfaceDeclaration(d) && d.members.some((m) => ts.isConstructSignatureDeclaration(m)))) {
       return this.emitComputedType(node);
     }
+    if (own && this.isDictInterface(symbol) && this.isLoose(this.checker.getTypeFromTypeNode(node))) {
+      this.usePixi('Json');
+      return 'Json';
+    }
     if (own && this.isDictInterface(symbol)) {
       this.usePixi('Dict');
       return `Dict<${node.typeArguments?.length === 1 ? this.emit(node.typeArguments[0]) : this.emit(symbol.declarations[0].members[0].type)}>`;
@@ -1001,7 +1582,7 @@ class Porter {
     if (!own) {
       const short = name.split('.').pop();
       const mapped = TYPE_NAMES.get(short) ?? short;
-      if (mapped === 'f64') return mapped;
+      if (mapped === 'f64' || mapped === 'string') return mapped;
       if (libExports().has(mapped) && !libGenerics().has(mapped)) {
         this.usePixi(mapped);
         return mapped;
@@ -1011,13 +1592,60 @@ class Porter {
   }
 
   emitTypeLiteral(node) {
+    if (this.isLoose(this.checker.getTypeFromTypeNode(node))) {
+      this.usePixi('Json');
+      return 'Json';
+    }
     if (node.members.length === 1 && ts.isIndexSignatureDeclaration(node.members[0])) {
       this.usePixi('Dict');
       return `Dict<${this.emit(node.members[0].type)}>`;
     }
     const type = this.checker.getTypeFromTypeNode(node);
+    const given = this.givenClass(node);
+    if (given) return given;
     const shape = type.getCallSignatures().length ? null : this.classForShape(type, this.typeHint(node), node);
-    return shape ?? this.emitChildren(node);
+    if (shape) return shape;
+    this.report(node, 'this object type has no class of its own; took Json, name the type', true);
+    this.usePixi('Json');
+    return 'Json';
+  }
+
+  // The one named type every value handed to an unnamed shape of methods has, which the slot then takes, or null.
+  givenClass(node, seen = new Set()) {
+    if (seen.has(node) || !node.members.some(ts.isMethodSignature)) return null;
+    seen.add(node);
+    const named = new Set();
+    const given = this.facts.given.get(node);
+    if (!given?.size) return this.declaringAll(node);
+    for (const type of given) {
+      const decl = type?.getSymbol()?.declarations?.[0];
+      if (!decl) return null;
+      if (ts.isTypeLiteralNode(decl)) {
+        const through = this.givenClass(decl, seen);
+        if (through) named.add(through);
+        else if (decl !== node) return null;
+      } else if (ts.isClassDeclaration(decl) || ts.isInterfaceDeclaration(decl)) {
+        named.add(this.typeName(type, node));
+      } else {
+        return null;
+      }
+    }
+    return named.size === 1 ? [...named][0] : null;
+  }
+
+  // The one named type of the project that declares every method of a shape nothing is handed to, or null.
+  declaringAll(node) {
+    const names = node.members.map((member) => member.name?.getText(node.getSourceFile()));
+    const found = [];
+    for (const file of this.program.getSourceFiles()) {
+      if (file.isDeclarationFile || this.program.isSourceFileFromExternalLibrary(file)) continue;
+      for (const statement of file.statements) {
+        if (!ts.isInterfaceDeclaration(statement) && !ts.isClassDeclaration(statement)) continue;
+        const type = this.checker.getTypeAtLocation(statement.name ?? statement);
+        if (names.every((name) => name && type.getProperty(name))) found.push(type);
+      }
+    }
+    return found.length === 1 ? this.typeName(found[0], node)?.replace(/<[^<>]*>$/, '') ?? null : null;
   }
 
   emitForIn(node) {
@@ -1185,18 +1813,28 @@ class Porter {
   emitChildren(node) {
     let out = '';
     let pos = node.getStart(this.sf);
+    // A list of type parameters ends with no comma here.
+    const lastParameter = node.typeParameters?.hasTrailingComma ? node.typeParameters.at(-1) : null;
+    const gap = (end) => (lastParameter && pos === lastParameter.end ? this.slice(pos, end).replace(',', '') : this.slice(pos, end));
     ts.forEachChild(node, (child) => {
       const start = child.getStart(this.sf);
       // A first child shares its parent's leading trivia, already written.
       if (start < pos || child.end < pos) return;
-      out += this.slice(pos, start) + this.emit(child);
+      out += gap(start) + this.emit(child);
       pos = child.end;
     });
-    return out + this.slice(pos, node.end);
+    return out + gap(node.end);
   }
 
   emit(node) {
     let code = this.emitValue(node);
+    if (ts.isClassElement(node) && node.name && ts.isPrivateIdentifier(node.name) && !/^private\b/.test(code)) code = `private ${code}`;
+    // A type declared inside a function is declared at the top of the file here.
+    if ((ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) && code.trim() && !ts.isSourceFile(this.enclosingFunction(node))) {
+      const indent = this.indentOf(node);
+      this.generated.push(code.split('\n').map((line) => (line.startsWith(indent) ? line.slice(indent.length) : line)).join('\n'));
+      return '';
+    }
     // What a jump to a label needs written around the statements it leaves and skips.
     const exits = this.labelExits.get(node);
     if (exits) {
@@ -1273,9 +1911,17 @@ class Porter {
     if (forwarded) return forwarded;
     const json = this.emitJson(node);
     if (json) return json;
+    // `+text` is the number the text spells, as Number(text) is.
+    if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.PlusToken && this.isString(node.operand)) {
+      return `parseFloat(${this.emit(node.operand)})`;
+    }
+    // A function that may be missing, beside another value in a test, is tested for being there.
+    if (this.isFunctionTest(node)) return `${this.emitNode(node)} != null`;
     // JavaScript reads an optional number as false when it is missing, zero or NaN.
     if ((ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) && node.parent && this.isCondition(node)
       && !this.isDeclarationName(node) && this.isOptionalNumber(node)) {
+      // A count read through a chain that may break is a whole number, and none is zero of them.
+      if (this.isIntExpression(node) && /\?\./.test(node.getText(this.sf))) return `((${this.emitNode(node)} ?? 0) != 0)`;
       this.usePixi('orElse');
       const chained = /\?\./.test(node.getText(this.sf)) ? ' ?? NaN' : '';
       return `(orElse(${this.emitNode(node)}${chained}, 0) != 0)`;
@@ -1283,9 +1929,22 @@ class Porter {
     if (ts.isPropertyAccessExpression(node) && this.isOperand(node) && /\?\./.test(node.getText(this.sf)) && this.isOptionalNumber(node)) {
       return `(${this.emitNode(node)} ?? ${node.name.text === 'length' ? '0' : 'NaN'})`;
     }
+    // `a?.b` answers undefined where `a` is missing, which a number or a flag cannot be here.
+    if ((ts.isPropertyAccessExpression(node) || (ts.isCallExpression(node) && this.inOptionalChain(node))) && node.parent
+      && /\?\./.test(node.getText(this.sf)) && !this.isWriteTarget(node) && !this.isJson(node) && !ts.isExpressionStatement(node.parent)
+      && !(ts.isCallExpression(node.parent) && node.parent.expression === node) && !ts.isPropertyAccessExpression(node.parent)
+      && !(ts.isBinaryExpression(node.parent) && node.parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken && node.parent.left === node)) {
+      const type = this.checker.getTypeAtLocation(node);
+      const bare = this.checker.getNonNullableType(type);
+      const missing = bare !== type || this.chainMayMiss(node);
+      if (missing && bare.flags & ts.TypeFlags.NumberLike && !(bare.flags & ts.TypeFlags.EnumLike)) return `(${this.emitNode(node)} ?? NaN)`;
+      if (missing && bare.flags & ts.TypeFlags.BooleanLike) return `(${this.emitNode(node)} ?? false)`;
+    }
     if (this.filtersGaps(node)) {
-      const element = this.typeName(this.checker.getTypeArguments(this.checker.getTypeAtLocation(node))[0], node);
-      if (element) {
+      const item = this.checker.getTypeArguments(this.checker.getTypeAtLocation(node))[0];
+      const element = this.typeName(item, node);
+      // A gap in a list of numbers is NaN, which the filter itself drops.
+      if (element && !(item.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike))) {
         this.usePixi('compact');
         return `compact<${element}>(${this.emitNode(node)})`;
       }
@@ -1294,7 +1953,7 @@ class Porter {
     if (narrowed) return narrowed;
     const subclass = this.narrowedClass(node);
     if (subclass) return `(${this.emitNode(node)} as ${subclass})`;
-    if (this.isNarrowedLocal(node)) return `${this.emitNode(node)}!`;
+    if (this.isNarrowedLocal(node) || this.isStaleField(node)) return `${this.emitNode(node)}!`;
     const cast = this.numberAsEnum(node);
     if (cast) return `<${cast}><i32>(${this.emitNode(node)})`;
     if (this.isTextPosition(node)) return `<i32>(${this.emitNode(node)})`;
@@ -1309,8 +1968,51 @@ class Porter {
   // Whether a value TypeScript types as `any` is one the code says is `any`: declared so, parsed from JSON, or read
   // from such a value. It is a Json here. A value that is `any` only for want of a type is not one.
   isJson(node) {
-    if (!node || !ts.isExpression(node) || !(this.checker.getTypeAtLocation(node).flags & ts.TypeFlags.Any)) return false;
-    return this.readsJson(node, new Set());
+    if (!node || !ts.isExpression(node)) return false;
+    if (this.fromJsonImport(node)) return true;
+    return this.isLoose(this.checker.getTypeAtLocation(node)) && this.readsJson(node, new Set());
+  }
+
+  // A Json, or a name declared as one that a test has since narrowed to a type.
+  isJsonAtHeart(node) {
+    return this.isJson(node) || (ts.isIdentifier(node) && ts.isExpression(node) && !this.isDeclarationName(node) && this.readsJson(node, new Set()));
+  }
+
+  // An imported JSON file, or an object or list read from one; TypeScript types these by what the file holds.
+  fromJsonImport(node) {
+    if (ts.isIdentifier(node)) return this.jsonImports.has(this.checker.getSymbolAtLocation(node));
+    return (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && this.fromJsonImport(node.expression)
+      && !this.jsonReader(this.checker.getTypeAtLocation(node));
+  }
+
+  // Whether a type says nothing of its value: `any`, `unknown`, a value of more than one plain kind such as `string | number`,
+  // or an object of them by key, as `Record<string, unknown>` is. A type that holds itself by key is one as well.
+  isLoose(type, seen = new Set()) {
+    if (type.flags & LOOSE || seen.has(type)) return true;
+    if (isShapeChoice(type, this.checker, this.facts)) return true;
+    if (type.isUnion()) {
+      const parts = type.types.filter((t) => !(t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)));
+      if (parts.length > 0 && parts.every((t) => this.isLoose(t, seen))) return true;
+      const kinds = new Set(parts.map((t) => PLAIN_KINDS.find((kind) => t.flags & kind)));
+      kinds.delete(undefined);
+      // A keyed type that holds itself beside plain values is read by key whether or not the code tests a value.
+      return kinds.size > 1 && (this.facts.testedKinds.has(kindsKey(parts)) || parts.some((t) => seen.has(t)))
+        && parts.every((t) => PLAIN_KINDS.some((kind) => t.flags & kind) || this.isLoose(t, seen) || this.isOwnShape(t));
+    }
+    if (!(type.flags & ts.TypeFlags.Object)) return false;
+    // An object whose keys are worked out from the keys of another type is read by key.
+    const mapped = type.objectFlags & ts.ObjectFlags.Mapped ? type.declaration : null;
+    if (mapped && this.isOwnFile(mapped.getSourceFile()) && mapped.typeParameter.constraint && ts.isTypeOperatorNode(mapped.typeParameter.constraint)) return true;
+    // An unnamed object whose every field is `unknown` is one the code is about to test, field by field.
+    const fields = type.getProperties();
+    if (fields.length && !type.getCallSignatures().length && type.symbol?.name === '__type'
+      && fields.every((field) => field.valueDeclaration && ts.isPropertySignature(field.valueDeclaration)
+        && field.valueDeclaration.type?.kind === ts.SyntaxKind.UnknownKeyword)) return true;
+    if (type.getProperties().length || type.getCallSignatures().length) return false;
+    const info = this.checker.getIndexInfoOfType(type, ts.IndexKind.String);
+    if (!info || info.type.flags & ts.TypeFlags.Any) return false;
+    seen.add(type);
+    return this.isLoose(info.type, seen);
   }
 
   // An `any` that fills in a generic's type parameter, which no value read from JSON can be.
@@ -1324,8 +2026,19 @@ class Porter {
   // Whether a declaration's written type is `any`. A function's `any` parameter that every call hands one type is that type,
   // and an `any` variable started from a typed value is that value.
   saysAny(decl) {
-    if (!writesAny(decl?.type)) return false;
-    if (ts.isVariableDeclaration(decl) && decl.initializer && !(this.checker.getTypeAtLocation(decl.initializer).flags & ts.TypeFlags.Any)) return false;
+    if (!decl?.type) return false;
+    // Only the project's own code says a value of several kinds is one to test; a library's is whatever its port takes.
+    // A library's type that works out to `any` is the class the code hands it, not a value to test.
+    const worked = ts.isTypeReferenceNode(decl.type)
+      && !this.checker.getSymbolAtLocation(decl.type.typeName)?.declarations?.some((d) => this.isOwnFile(d.getSourceFile()))
+      && !['Record', 'Array', 'ReadonlyArray', 'Map', 'Set', 'Promise'].includes(decl.type.typeName.getText(this.sf));
+    if (!writesAny(decl.type) && !(this.isOwnFile(decl.getSourceFile()) && !worked && this.isLoose(this.checker.getTypeFromTypeNode(decl.type)))) return false;
+    if (decl.type.kind === ts.SyntaxKind.AnyKeyword && ts.isVariableDeclaration(decl) && decl.initializer
+      && !(this.checker.getTypeAtLocation(decl.initializer).flags & ts.TypeFlags.Any)) return false;
+    if (decl.type.kind === ts.SyntaxKind.UnknownKeyword) return true;
+    // A parameter that takes any object is what the code goes on to use it as.
+    if (ts.isParameter(decl) && ts.isIdentifier(decl.name) && decl.getSourceFile() === this.sf && this.isLooseObject(decl)
+      && this.usageType(this.checker.getSymbolAtLocation(decl.name))) return false;
     if (ts.isPropertyDeclaration(decl)) return this.anyField(decl) === 'Json';
     return !ts.isParameter(decl) || this.anyParameter(decl) === 'Json';
   }
@@ -1366,11 +2079,15 @@ class Porter {
     if (seen.has(node)) return false;
     seen.add(node);
     const saysAny = (decl) => this.saysAny(decl);
-    const any = (expression) => !!(this.checker.getTypeAtLocation(expression).flags & ts.TypeFlags.Any);
+    const any = (expression) => this.isLoose(this.checker.getTypeAtLocation(expression));
     const answer = () => {
       if (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node)) return this.readsJson(node.expression, seen);
       if (ts.isIdentifier(node)) {
+        if (this.jsonImports.has(this.checker.getSymbolAtLocation(node))) return true;
         const decl = this.checker.getSymbolAtLocation(node)?.valueDeclaration;
+        // A name unpacked from a Json is one of its values.
+        if (decl && ts.isBindingElement(decl) && ts.isObjectBindingPattern(decl.parent) && ts.isVariableDeclaration(decl.parent.parent)
+          && decl.parent.parent.initializer) return this.readsJson(decl.parent.parent.initializer, seen);
         if (!decl || !(ts.isParameter(decl) || ts.isVariableDeclaration(decl) || ts.isPropertyDeclaration(decl))) return false;
         if (decl.type || !ts.isVariableDeclaration(decl)) return saysAny(decl);
         const loop = decl.parent.parent;
@@ -1379,15 +2096,17 @@ class Porter {
       }
       if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
         if (any(node.expression)) return this.readsJson(node.expression, seen);
+        if (ts.isPropertyAccessExpression(node) && this.mergedLoose(this.checker.getTypeAtLocation(node.expression), node.name.text)) return true;
         if (ts.isPropertyAccessExpression(node)) return saysAny(this.checker.getSymbolAtLocation(node.name)?.valueDeclaration);
         // An item of a list the code declares as a list of `any`.
         const list = ts.isIdentifier(node.expression) ? this.checker.getSymbolAtLocation(node.expression)?.valueDeclaration : null;
         const element = list?.type && this.checker.isArrayType(this.checker.getTypeFromTypeNode(list.type))
           ? this.checker.getTypeArguments(this.checker.getTypeFromTypeNode(list.type))[0] : null;
-        return !!element && !!(element.flags & ts.TypeFlags.Any);
+        return !!element && !!(element.flags & LOOSE);
       }
       if (ts.isCallExpression(node)) {
         if (node.expression.getText() === 'JSON.parse') return true;
+        if (HAS_OWN.test(node.expression.getText())) return false;
         const fn = this.checker.getResolvedSignature(node)?.declaration;
         if (!fn || fn.type || !fn.body || !this.isOwnFile(fn.getSourceFile())) return saysAny(fn);
         let found = false;
@@ -1398,6 +2117,14 @@ class Porter {
         };
         visit(fn);
         return found;
+      }
+      if (ts.isAsExpression(node)) {
+        const type = this.checker.getTypeFromTypeNode(node.type);
+        let outer = node.parent;
+        while (ts.isParenthesizedExpression(outer)) outer = outer.parent;
+        // A cast through `unknown` to a type is that type, not a value to test.
+        const castOn = (ts.isAsExpression(outer) || ts.isTypeAssertionExpression(outer)) && !this.isLoose(this.checker.getTypeFromTypeNode(outer.type));
+        return !castOn && this.isLoose(type) && !(type.flags & ts.TypeFlags.Any);
       }
       if (ts.isConditionalExpression(node)) return this.readsJson(node.whenTrue, seen) || this.readsJson(node.whenFalse, seen);
       if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) return this.readsJson(node.left, seen);
@@ -1416,11 +2143,65 @@ class Porter {
     const named = this.enumName(bare);
     if (named) return `<${named}><i32>`;
     if (bare.flags & ts.TypeFlags.NumberLike) return 'num';
-    if (bare.flags & ts.TypeFlags.StringLike) return missing ? 'textOrNull' : 'text';
+    // One of several texts is a text.
+    if (bare.flags & ts.TypeFlags.StringLike || (bare.isUnion() && bare.types.every((t) => t.flags & ts.TypeFlags.StringLike))) return missing ? 'textOrNull' : 'text';
     if (bare.flags & ts.TypeFlags.BooleanLike) return 'flag';
-    if (this.checker.isArrayType(bare) && this.checker.getTypeArguments(bare)[0].flags & ts.TypeFlags.Any) return 'list';
+    if (this.checker.isArrayType(bare) && this.checker.getTypeArguments(bare)[0].flags & LOOSE) return 'list';
     const list = { 'Array<f64>': 'numbers', 'Array<string>': 'texts' }[this.typeName(bare, this.sf, false)];
-    return list ? `${list}${missing ? 'OrNull' : ''}` : null;
+    if (list) return `${list}${missing ? 'OrNull' : ''}`;
+    const shape = this.shapeReader(bare);
+    return shape ? `@${shape}${missing ? '?' : ''}` : null;
+  }
+
+  shapeFields(type) {
+    const groupOf = (member) => this.facts.merged.get(member.getSymbol()?.declarations?.[0]);
+    const members = type.isUnion() ? type.types : [type];
+    const group = members.every((member) => groupOf(member) === groupOf(members[0])) ? groupOf(members[0]) : null;
+    if (!group) return this.isOwnShape(type) ? type.getProperties() : null;
+    const fields = new Map();
+    for (const member of group.types) for (const field of member.getProperties()) if (!fields.has(field.name)) fields.set(field.name, field);
+    return [...fields.values()];
+  }
+
+  // The function that reads one of the project's shapes out of a Json, field by field; it is written beside the code that
+  // first wants it. What it answers is a copy, where TypeScript's cast is the same object.
+  shapeReader(type) {
+    const fields = this.shapeFields(type);
+    const name = fields ? this.typeName(type, this.sf) : null;
+    if (!name || !/^\w+$/.test(name)) return null;
+    const fn = `${name.charAt(0).toLowerCase()}${name.slice(1)}Of`;
+    if (this.shapeReaders.has(name)) return this.shapeReaders.get(name);
+    this.shapeReaders.set(name, fn);
+    const lines = fields.map((field) => {
+      if (this.mergedLoose(type, field.name)) return `${field.name}: from.get('${field.name}')`;
+      const read = this.readField(`from.get('${field.name}')`, this.checker.getTypeOfSymbolAtLocation(field, this.sf), !!(field.flags & ts.SymbolFlags.Optional));
+      return read ? `${field.name}: ${read}` : null;
+    });
+    if (lines.includes(null)) {
+      this.shapeReaders.set(name, null);
+      return null;
+    }
+    this.usePixi('Json');
+    this.generated.push(`function ${fn}(from: Json): ${name} {\n    return { ${lines.join(', ')} };\n}`);
+    return fn;
+  }
+
+  // One field of a shape read out of a Json.
+  readField(code, type, optional) {
+    if (this.isLoose(type)) return code;
+    const bare = this.checker.getNonNullableType(type);
+    const missing = optional || bare !== type;
+    const element = this.checker.isArrayType(bare) ? this.checker.getTypeArguments(bare)[0] : null;
+    const item = element && !this.isLoose(element) ? this.shapeReader(this.checker.getNonNullableType(element)) : null;
+    if (item) {
+      const list = `${code}.list().map((item: Json): ${this.typeName(element, this.sf)} => ${item}(item))`;
+      return missing ? `(${code}.absent ? null : ${list})` : list;
+    }
+    const plain = this.jsonReader(optional ? bare : type);
+    if (!plain) return null;
+    // A text or a list left out reads as missing, the way its field holds it.
+    const reader = missing && ['text', 'numbers', 'texts'].includes(plain) ? `${plain}OrNull` : plain;
+    return this.readJson(code, reader.startsWith('@') && missing && !reader.endsWith('?') ? `${reader}?` : reader);
   }
 
   // The reader a Json takes from where it stands, or null where it stays a Json.
@@ -1439,7 +2220,11 @@ class Porter {
       const label = parent.caseBlock.clauses.find((clause) => ts.isCaseClause(clause))?.expression;
       return label ? this.jsonReader(typeOf(label)) : null;
     }
-    if (ts.isAsExpression(parent) || ts.isTypeAssertionExpression(parent)) return this.jsonReader(this.checker.getTypeFromTypeNode(parent.type));
+    if (ts.isAsExpression(parent) || ts.isTypeAssertionExpression(parent)) {
+      // `as unknown as Shape` reads the shape.
+      const outer = this.isLoose(this.checker.getTypeFromTypeNode(parent.type)) && ts.isAsExpression(parent.parent) ? parent.parent : parent;
+      return this.jsonReader(this.checker.getTypeFromTypeNode(outer.type));
+    }
     if ((ts.isVariableDeclaration(parent) || ts.isPropertyDeclaration(parent) || ts.isParameter(parent)) && parent.initializer === node) {
       return parent.type ? this.jsonReader(this.checker.getTypeFromTypeNode(parent.type)) : null;
     }
@@ -1475,13 +2260,15 @@ class Porter {
   // The Json a value is, before anything reads it as a type.
   emitJsonValue(node) {
     if (ts.isNonNullExpression(node)) return this.emit(node.expression);
-    if (ts.isPropertyAccessExpression(node) && this.isJson(node.expression) && !(ts.isCallExpression(node.parent) && node.parent.expression === node)) {
-      return `${this.emit(node.expression)}.get('${node.name.text}')`;
+    // A narrowed name is written bare, so it is not read as the type it was narrowed to.
+    const object = (expression) => (this.isJson(expression) ? this.emit(expression) : this.emitNode(expression));
+    if (ts.isPropertyAccessExpression(node) && this.isJsonAtHeart(node.expression) && !(ts.isCallExpression(node.parent) && node.parent.expression === node)) {
+      return `${object(node.expression)}.get('${node.name.text}')`;
     }
-    if (ts.isElementAccessExpression(node) && this.isJson(node.expression)) {
+    if (ts.isElementAccessExpression(node) && this.isJsonAtHeart(node.expression)) {
       const key = node.argumentExpression;
       const read = this.isJson(key) ? 'item' : this.isString(key) ? 'get' : 'at';
-      return `${this.emit(node.expression)}.${read}(${this.emit(key)})`;
+      return `${object(node.expression)}.${read}(${this.emit(key)})`;
     }
     if (ts.isCallExpression(node) && node.expression.getText(this.sf) === 'JSON.parse') {
       this.usePixi('Json');
@@ -1492,7 +2279,7 @@ class Porter {
 
   // A value going where the code says `any` goes, as a Json.
   jsonFor(node) {
-    if (!ts.isExpression(node) || !node.parent || this.isJson(node) || this.checker.getTypeAtLocation(node).flags & ts.TypeFlags.Any) return null;
+    if (!ts.isExpression(node) || !node.parent || this.isJson(node) || this.isLoose(this.checker.getTypeAtLocation(node))) return null;
     const parent = node.parent;
     const saysAny = (decl) => this.saysAny(decl);
     let wanted = false;
@@ -1510,11 +2297,81 @@ class Porter {
       wanted = !!fn && !ts.isSourceFile(fn) && saysAny(fn);
     } else if (ts.isConditionalExpression(parent) && parent.condition !== node) {
       wanted = this.isJson(parent) && this.jsonWanted(parent) === null;
+    } else if (ts.isAsExpression(parent)) {
+      // `value as unknown`, the first step of a cast the checker would not allow in one.
+      let outer = parent.parent;
+      while (ts.isParenthesizedExpression(outer)) outer = outer.parent;
+      // A cast through `unknown` to a class is still the class; only a value left as `unknown` is one to test.
+      wanted = this.isLoose(this.checker.getTypeFromTypeNode(parent.type)) && !(this.checker.getTypeFromTypeNode(parent.type).flags & ts.TypeFlags.Any)
+        && (!(ts.isAsExpression(outer) || ts.isTypeAssertionExpression(outer)) || this.isLoose(this.checker.getTypeFromTypeNode(outer.type)));
     }
-    if (!wanted) return null;
+    return wanted ? this.toJson(node) : null;
+  }
+
+  // A typed value as the Json it is where the code wants `unknown`: a literal is built key by key, and an object of one of the
+  // project's own shapes is written out field by field.
+  toJson(node) {
     this.usePixi('Json');
     if (isAbsent(node)) return node.kind === ts.SyntaxKind.NullKeyword ? 'Json.NULL' : 'Json.UNDEFINED';
-    return `Json.of(${this.emitNode(node)})`;
+    if (ts.isParenthesizedExpression(node)) return this.toJson(node.expression);
+    if (ts.isIdentifier(node) && ts.isShorthandPropertyAssignment(node.parent)) {
+      return this.jsonOfTyped(this.emitIdentifier(node), this.checker.getTypeAtLocation(node), node);
+    }
+    if (this.isJson(node)) return this.emit(node);
+    if (ts.isArrayLiteralExpression(node) && !node.elements.some((element) => ts.isSpreadElement(element))) {
+      return `Json.listOf([${node.elements.map((element) => this.toJson(element)).join(', ')}])`;
+    }
+    if (!ts.isObjectLiteralExpression(node)) return this.jsonOfTyped(this.emitNode(node), this.checker.getTypeAtLocation(node), node, this.isPureAccess(node));
+    let code = 'Json.object()';
+    for (const property of node.properties) {
+      const name = property.name;
+      if (ts.isPropertyAssignment(property) && (ts.isIdentifier(name) || ts.isStringLiteral(name))) {
+        code += `.set('${name.text}', ${this.toJson(property.initializer)})`;
+      } else if (ts.isPropertyAssignment(property) && ts.isComputedPropertyName(name)) {
+        code += `.set(${this.emit(name.expression)}, ${this.toJson(property.initializer)})`;
+      } else if (ts.isShorthandPropertyAssignment(property)) {
+        code += `.set('${name.text}', ${this.toJson(name)})`;
+      } else if (ts.isSpreadAssignment(property) && this.isJson(property.expression)) {
+        code += `.setAll(${this.emit(property.expression)})`;
+      } else if (ts.isSpreadAssignment(property) && this.isPureAccess(property.expression)
+        && this.isOwnShape(this.checker.getNonNullableType(this.checker.getTypeAtLocation(property.expression)))) {
+        const source = this.emit(property.expression);
+        const type = this.checker.getNonNullableType(this.checker.getTypeAtLocation(property.expression));
+        for (const field of type.getProperties()) {
+          code += `.set('${field.name}', ${this.jsonOfTyped(`${source}.${field.name}`, this.checker.getTypeOfSymbolAtLocation(field, node), node)})`;
+        }
+      } else {
+        this.report(property, 'this entry has no Json form; set it after the object is made', true);
+      }
+    }
+    return code;
+  }
+
+  // The Json of a value by its type; `pure` says the code may be written more than once.
+  jsonOfTyped(code, type, at, pure = true, depth = 0) {
+    const bare = this.checker.getNonNullableType(type);
+    const name = this.typeName(bare, at);
+    if (name === 'Json') return code;
+    if (name === 'f64' || name === 'bool' || name === 'string' || bare.symbol?.flags & ts.SymbolFlags.Enum) return `Json.of(${code})`;
+    if (name === 'Array<f64>' || name === 'Array<string>') return `Json.${name === 'Array<f64>' ? 'ofNumbers' : 'ofTexts'}(${code})`;
+    const fields = this.shapeFields(bare);
+    const element = this.checker.isArrayType(bare) ? this.checker.getTypeArguments(bare)[0] : null;
+    if (!name || depth > 4 || !(fields || element)) {
+      this.report(at, 'this value has no Json form; build one from its fields', true);
+      return `Json.of(${code})`;
+    }
+    if (element) {
+      const item = this.typeName(element, at);
+      return `Json.listOf(${code}.map((item: ${item}): Json => ${this.jsonOfTyped('item', element, at, true, depth + 1)}))`;
+    }
+    const source = pure ? code : 'source';
+    let made = 'Json.object()';
+    for (const field of fields) {
+      made += `.set('${field.name}', ${this.mergedLoose(bare, field.name) ? `${source}.${field.name}`
+        : this.jsonOfTyped(`${source}.${field.name}`, this.checker.getTypeOfSymbolAtLocation(field, at), at, true, depth + 1)})`;
+    }
+    if (bare !== type) return pure ? `(${code} != null ? ${made.replaceAll(`${code}.`, `${code}!.`)} : Json.UNDEFINED)` : `((source: ${name}?): Json => (source != null ? ${made.replaceAll('source.', 'source!.')} : Json.UNDEFINED))(${code})`;
+    return pure ? made : `((source: ${name}): Json => ${made})(${code})`;
   }
 
   // A value the code types as `any` is a Json: a read of it goes through the Json, and it is read as the type
@@ -1523,6 +2380,14 @@ class Porter {
     const made = this.jsonFor(node);
     if (made) return made;
     if (ts.isTypeOfExpression(node) && this.isJson(node.expression)) return `${this.emit(node.expression)}.typeOf()`;
+    if (ts.isTypeOfExpression(node)) {
+      const kind = this.kindOfTyped(node.expression);
+      if (kind) return kind;
+      // A name the tests before this one narrowed to nothing is still the Json it was declared as.
+      const symbol = ts.isIdentifier(node.expression) ? this.checker.getSymbolAtLocation(node.expression) : null;
+      const declared = symbol?.valueDeclaration ? this.checker.getTypeOfSymbolAtLocation(symbol, symbol.valueDeclaration) : null;
+      if ((declared && this.isLoose(declared)) || this.isJsonAtHeart(node.expression)) return `${this.emitNode(node.expression)}.typeOf()`;
+    }
     if (ts.isBinaryExpression(node) && (this.isJson(node.left) || this.isJson(node.right))) {
       const kind = node.operatorToken.kind;
       const strict = kind === ts.SyntaxKind.EqualsEqualsEqualsToken || kind === ts.SyntaxKind.ExclamationEqualsEqualsToken;
@@ -1535,6 +2400,13 @@ class Porter {
         }
         if (this.isJson(other)) return `${equals ? '' : '!'}${this.emit(value)}.same(${this.emit(other)})`;
       }
+      // A store by key into a Json.
+      const target = node.left;
+      if (kind === ts.SyntaxKind.EqualsToken && (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target))
+        && this.isJson(target.expression) && ts.isExpressionStatement(node.parent)) {
+        const key = ts.isPropertyAccessExpression(target) ? `'${target.name.text}'` : this.emit(target.argumentExpression);
+        return `${this.emit(target.expression)}.set(${key}, ${this.toJson(node.right)})`;
+      }
       if (kind === ts.SyntaxKind.QuestionQuestionToken && this.isJson(node.left)) {
         const left = this.emit(node.left);
         const whole = isAbsent(node.right) ? left : `${left}.or(${this.emit(node.right)})`;
@@ -1544,10 +2416,25 @@ class Porter {
     }
     // A Json that TypeScript narrowed to a plain type by a test is read as that type.
     if (ts.isIdentifier(node) && ts.isExpression(node) && node.parent && !this.isDeclarationName(node) && !this.isJson(node)
-      && !ts.isTypeOfExpression(node.parent) && this.saysAny(this.checker.getSymbolAtLocation(node)?.valueDeclaration)) {
+      && !ts.isTypeOfExpression(node.parent) && this.namedJson(this.checker.getSymbolAtLocation(node)?.valueDeclaration)) {
       const reader = this.jsonReader(this.checker.getTypeAtLocation(node));
       if (reader) return this.readJson(this.emitNode(node), reader);
     }
+    // A field of a Json that a test narrowed is read as what the test showed.
+    if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !this.isJson(node) && this.isJsonAtHeart(node.expression)
+      && !this.isWriteTarget(node) && !(ts.isCallExpression(node.parent) && node.parent.expression === node)) {
+      const reader = this.jsonReader(this.checker.getTypeAtLocation(node));
+      const value = reader && this.emitJsonValue(node);
+      if (value) return this.readJson(value, reader);
+    }
+    // A field the shapes of a union type differently, read as the type its shape gives it.
+    if (ts.isPropertyAccessExpression(node) && !this.isJson(node) && !this.isWriteTarget(node)
+      && this.mergedLoose(this.checker.getTypeAtLocation(node.expression), node.name.text)) {
+      const reader = this.jsonReader(this.checker.getTypeAtLocation(node));
+      if (reader) return this.readJson(this.emitNode(node), reader);
+    }
+    const tested = this.emitJsonTest(node);
+    if (tested) return tested;
     if (!this.isJson(node) || ts.isParenthesizedExpression(node.parent) || ts.isNonNullExpression(node.parent)
       || ts.isConditionalExpression(node)) return null;
     const value = this.emitJsonValue(node) ?? this.emitNode(node);
@@ -1555,7 +2442,25 @@ class Porter {
     return reader ? this.readJson(value, reader) : value;
   }
 
+  // Whether a name is declared as a Json, or unpacked from one.
+  namedJson(decl) {
+    const source = decl && ts.isBindingElement(decl) && ts.isObjectBindingPattern(decl.parent) && ts.isVariableDeclaration(decl.parent.parent)
+      ? decl.parent.parent.initializer : null;
+    if (source) return this.isJson(source);
+    // A name with no type of its own is what it was first given.
+    const first = decl && ts.isVariableDeclaration(decl) && !decl.type && decl.initializer && !ts.isForOfStatement(decl.parent.parent) ? decl.initializer : null;
+    return first ? this.isJson(first) : this.saysAny(decl);
+  }
+
+  // `Array.isArray(value)` and `Number.isFinite(value)` and their like, asked of a Json.
+  emitJsonTest(node) {
+    if (!ts.isCallExpression(node) || node.arguments.length !== 1 || !this.isJsonAtHeart(node.arguments[0])) return null;
+    const test = JSON_TESTS.get(node.expression.getText(this.sf));
+    return test ? `${this.emitJsonValue(node.arguments[0]) ?? this.emitNode(node.arguments[0])}.${test}()` : null;
+  }
+
   readJson(value, reader) {
+    if (reader.startsWith('@')) return reader.endsWith('?') ? `(${value}.absent ? null : ${reader.slice(1, -1)}(${value}))` : `${reader.slice(1)}(${value})`;
     return reader.startsWith('<') ? `${reader}${value}.num()` : `${value}.${reader}()`;
   }
 
@@ -1584,6 +2489,46 @@ class Porter {
       && !this.enumName(bare, false) && !this.provenThere(node, symbol);
   }
 
+  // A field of this object that may be missing and that TypeScript knows is there, by a test of a chain through it
+  // or one a call has run since: AnimaScript takes a call as able to clear the field.
+  isStaleField(node) {
+    if (!ts.isPropertyAccessExpression(node) || node.expression.kind !== ts.SyntaxKind.ThisKeyword || !node.parent
+      || this.isWriteTarget(node) || ts.isNonNullExpression(node.parent) || node.parent.questionDotToken) return false;
+    const decl = this.checker.getSymbolAtLocation(node.name)?.valueDeclaration;
+    if (!decl || !ts.isPropertyDeclaration(decl)) return false;
+    const declared = this.checker.getTypeAtLocation(decl.name);
+    const here = this.checker.getTypeAtLocation(node);
+    const bare = this.checker.getNonNullableType(declared);
+    if (declared === bare || here !== this.checker.getNonNullableType(here)
+      || bare.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Any | ts.TypeFlags.TypeParameter)) return false;
+    const fn = this.enclosingFunction(node);
+    if (!fn || ts.isSourceFile(fn)) return false;
+    const text = node.getText(this.sf);
+    const start = node.getStart(this.sf);
+    let shown = null;
+    const calls = [];
+    const visit = (child) => {
+      if (child.end <= start && ts.isCallExpression(child) && this.reachesThroughThis(child.expression)) calls.push(child);
+      if (child !== node && child.end <= start && ts.isPropertyAccessExpression(child) && child.getText(this.sf) === text
+        && (this.isWriteTarget(child) || this.isCondition(child) || child.parent.questionDotToken)) shown = child;
+      ts.forEachChild(child, visit);
+    };
+    visit(fn);
+    if (!shown) return false;
+    const from = this.isWriteTarget(shown) ? shown.parent.end : shown.end;
+    return !!shown.parent.questionDotToken || calls.some((call) => call.end > from);
+  }
+
+  // Whether what is called hangs off this object, so that the call may store into its fields.
+  reachesThroughThis(callee) {
+    for (let current = callee; current; current = current.expression) {
+      if (current.kind === ts.SyntaxKind.ThisKeyword) return true;
+      if (!ts.isPropertyAccessExpression(current) && !ts.isElementAccessExpression(current) && !ts.isCallExpression(current)
+        && !ts.isNonNullExpression(current)) return false;
+    }
+    return false;
+  }
+
   // The subclass TypeScript narrowed a value to by a test AnimaScript does not follow, which takes a cast here.
   // AnimaScript follows `if (local instanceof Class)` and nothing wider.
   narrowedClass(node) {
@@ -1591,20 +2536,26 @@ class Porter {
       || this.isWriteTarget(node) || !ts.isExpression(node) || ts.isTypeNode(node.parent) || ts.isExpressionWithTypeArguments(node.parent)) return null;
     const symbol = ts.isIdentifier(node) ? this.symbolOf(node) : this.checker.getSymbolAtLocation(node.name);
     const decl = symbol?.valueDeclaration;
-    if (!decl || !(ts.isVariableDeclaration(decl) || ts.isParameter(decl) || ts.isPropertyDeclaration(decl))) return null;
+    if (!decl || !(ts.isVariableDeclaration(decl) || ts.isParameter(decl) || ts.isPropertyDeclaration(decl) || ts.isPropertySignature(decl))) return null;
     const here = this.checker.getNonNullableType(this.checker.getTypeAtLocation(node));
     const declared = this.checker.getNonNullableType(this.checker.getTypeOfSymbol(symbol));
-    if (here === declared || !here.isClass() || declared.flags & (ts.TypeFlags.Any | ts.TypeFlags.TypeParameter)
-      || !here.symbol.declarations?.every((d) => this.isOwnFile(d.getSourceFile()))) return null;
-    if (ts.isIdentifier(node) && this.isVariable(symbol)) {
-      const tests = (test) => (ts.isParenthesizedExpression(test) ? tests(test.expression)
-        : ts.isBinaryExpression(test) && test.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword
-          && ts.isIdentifier(test.left) && this.symbolOf(test.left) === symbol);
-      for (let child = node, parent = node.parent; parent && !ts.isFunctionLike(parent); child = parent, parent = parent.parent) {
-        if (ts.isIfStatement(parent) && child === parent.thenStatement && tests(parent.expression)) return null;
-      }
-    }
+    if (here === declared || !here.isClass() || declared.flags & (ts.TypeFlags.Any | ts.TypeFlags.TypeParameter)) return null;
+    // A field of one of several classes, a base class here, is read as the one a test found it to be.
+    const oneOf = !ts.isIdentifier(node) && declared.isUnion() && declared.types.includes(here);
+    if (!oneOf && (ts.isPropertySignature(decl) || !here.symbol.declarations?.every((d) => this.isOwnFile(d.getSourceFile())))) return null;
+    if (ts.isIdentifier(node) && this.isVariable(symbol) && this.inInstanceofBranch(node, symbol)) return null;
     return this.typeName(here, node);
+  }
+
+  // Whether a name is read where `if (name instanceof Class)` holds, which AnimaScript follows.
+  inInstanceofBranch(node, symbol) {
+    const tests = (test) => (ts.isParenthesizedExpression(test) ? tests(test.expression)
+      : ts.isBinaryExpression(test) && test.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword
+        && ts.isIdentifier(test.left) && this.symbolOf(test.left) === symbol);
+    for (let child = node, parent = node.parent; parent && !ts.isFunctionLike(parent); child = parent, parent = parent.parent) {
+      if (ts.isIfStatement(parent) && child === parent.thenStatement && tests(parent.expression)) return true;
+    }
+    return false;
   }
 
   // A place in a string, a list or a DataView is an integer here.
@@ -1627,10 +2578,15 @@ class Porter {
   wantsNumber(node) {
     const parent = node.parent;
     const stored = (ts.isBinaryExpression(parent) && parent.right === node && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken)
-      || ((ts.isVariableDeclaration(parent) || ts.isPropertyDeclaration(parent) || ts.isParameter(parent)) && parent.initializer === node)
-      || ts.isReturnStatement(parent) || ts.isConditionalExpression(parent)
+      || ((ts.isVariableDeclaration(parent) || ts.isPropertyDeclaration(parent) || ts.isParameter(parent) || ts.isPropertyAssignment(parent)) && parent.initializer === node)
+      || ts.isReturnStatement(parent) || ts.isConditionalExpression(parent) || ts.isArrayLiteralExpression(parent)
       || ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && !!parent.arguments?.includes(node));
     if (!stored) return false;
+    // Beside a number in the other arm, nothing is the missing number.
+    if (ts.isConditionalExpression(parent) && parent.condition !== node) {
+      const other = parent.whenTrue === node ? parent.whenFalse : parent.whenTrue;
+      if (this.checker.getNonNullableType(this.checker.getTypeAtLocation(other)).flags & ts.TypeFlags.NumberLike) return true;
+    }
     const wanted = this.checker.getContextualType(node);
     if (wanted && wanted.isUnion() && this.checker.getNonNullableType(wanted).flags & ts.TypeFlags.NumberLike) return true;
     if (ts.isReturnStatement(parent)) {
@@ -1641,6 +2597,26 @@ class Porter {
     const target = ts.isBinaryExpression(parent) ? parent.left : ts.isVariableDeclaration(parent) ? parent.name : null;
     const decl = target && ts.isIdentifier(target) ? this.checker.getSymbolAtLocation(target)?.valueDeclaration : null;
     return !!decl && ts.isVariableDeclaration(decl) && !decl.type && this.inferVariableType(decl) === 'f64';
+  }
+
+  // Beside a flag in the other arm of a choice, nothing is the flag left down.
+  wantsFlag(node) {
+    const parent = node.parent;
+    if (ts.isReturnStatement(parent)) {
+      const fn = this.enclosingFunction(node);
+      return !!fn && !ts.isSourceFile(fn) && this.returnTypeOf(fn) === 'bool';
+    }
+    // Stored where a flag or nothing is kept, nothing is the flag left down.
+    if ((ts.isPropertyAssignment(parent) && parent.initializer === node)
+      || (ts.isBinaryExpression(parent) && parent.right === node && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken)) {
+      const wanted = this.checker.getContextualType(node);
+      if (!wanted || !wanted.isUnion() || !(this.checker.getNonNullableType(wanted).flags & ts.TypeFlags.BooleanLike)) return false;
+      this.report(node, MISSING_FLAG, true);
+      return true;
+    }
+    if (!ts.isConditionalExpression(parent) || parent.condition === node) return false;
+    const other = parent.whenTrue === node ? parent.whenFalse : parent.whenTrue;
+    return !!(this.checker.getTypeAtLocation(other).flags & ts.TypeFlags.BooleanLike);
   }
 
   hasGaps(arrayType) {
@@ -1686,6 +2662,8 @@ class Porter {
       && type.getProperties().every((p) => p.declarations?.every((d) => this.isOwnFile(d.getSourceFile())
         && (ts.isPropertySignature(d) || ts.isPropertyAssignment(d) || ts.isShorthandPropertyAssignment(d))));
     const ownClass = given.isClass() && given.symbol.declarations?.every((d) => this.isOwnFile(d.getSourceFile()));
+    const bound = ownClass ? this.boundMethods(node, wanted) : null;
+    if (bound) return bound;
     if (!(isData(given) || ownClass) || !isData(wanted)) return null;
     const fields = wanted.getProperties();
     if (fields.length >= given.getProperties().length || !fields.every((field) => given.getProperty(field.name))) return null;
@@ -1693,7 +2671,32 @@ class Porter {
     if (!to || to === 'Point') return null;
     this.report(node, `'${node.getText(this.sf)}' is passed as a copy of the fields '${to}' has; writes to the copy are not seen here`);
     const source = this.emitNode(node);
-    return `{ ${fields.map((field) => `${field.name}: ${source}.${field.name}`).join(', ')} }`;
+    // A field the giver holds as a Json is read as what the shape's field is.
+    const copy = (field) => {
+      const from = this.checker.getTypeOfSymbolAtLocation(given.getProperty(field.name), node);
+      const read = this.isLoose(from) ? this.readField(`${source}.${field.name}`, this.checker.getTypeOfSymbolAtLocation(field, node), false) : null;
+      return `${field.name}: ${read ?? `${source}.${field.name}`}`;
+    };
+    return `{ ${fields.map(copy).join(', ')} }`;
+  }
+
+  // An object handed where an unnamed shape of methods is wanted goes as functions that call its own.
+  boundMethods(node, wanted) {
+    const symbol = wanted.aliasSymbol ?? wanted.getSymbol();
+    const decl = wanted.getSymbol()?.declarations?.[0];
+    if (!decl || !ts.isTypeLiteralNode(decl) || !this.isOwnFile(decl.getSourceFile()) || this.facts.implemented.has(symbol)) return null;
+    if (this.givenClass(decl)) return null;
+    const methods = wanted.getProperties();
+    if (!methods.length || !methods.every((m) => m.declarations?.every(ts.isMethodSignature))) return null;
+    const source = this.emitNode(node);
+    const parts = methods.map((method) => {
+      const signature = this.checker.getTypeOfSymbolAtLocation(method, node).getCallSignatures()[0];
+      const params = this.expectedParameters(node, signature);
+      const result = this.typeName(signature.getReturnType(), node) ?? 'void';
+      if (params.length !== signature.parameters.length) return null;
+      return `${method.name}: (${params.map((p) => `${p.name}: ${p.type}`).join(', ')}): ${result} => ${source}.${method.name}(${params.map((p) => p.name).join(', ')})`;
+    });
+    return parts.includes(null) ? null : `{ ${parts.join(', ')} }`;
   }
 
   // Where a number is compared or computed with, which a missing one cannot be here.
@@ -1716,10 +2719,22 @@ class Porter {
           this.usePixi('Json');
           return 'Json';
         }
-      // falls through
-      case ts.SyntaxKind.UnknownKeyword:
         this.report(node, `'${node.getText(this.sf)}' has no AnimaScript equivalent; name the type`, true);
         return node.getText(this.sf);
+      // A value the code must test before it reads is a Json, which answers those tests.
+      case ts.SyntaxKind.UnknownKeyword:
+        if (this.standsForType(node)) {
+          this.report(node, "'unknown' as a generic's type has no AnimaScript equivalent; name the type", true);
+          return 'unknown';
+        }
+        this.usePixi('Json');
+        return 'Json';
+      case ts.SyntaxKind.PrivateIdentifier: return this.privateName(node);
+      case ts.SyntaxKind.RegularExpressionLiteral: {
+        const [, source, flags] = /^\/(.*)\/(\w*)$/s.exec(node.text);
+        this.usePixi('pattern');
+        return `pattern('${source.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'${flags ? `, '${flags}'` : ''})`;
+      }
       case ts.SyntaxKind.NumericLiteral: return this.emitNumber(node);
       case ts.SyntaxKind.LabeledStatement: return this.emitLabeled(node);
       case ts.SyntaxKind.BreakStatement:
@@ -1727,8 +2742,19 @@ class Porter {
       case ts.SyntaxKind.EqualsEqualsEqualsToken: return '==';
       case ts.SyntaxKind.ExclamationEqualsEqualsToken: return '!=';
       case ts.SyntaxKind.UnionType: return this.emitUnionType(node);
-      case ts.SyntaxKind.TypeQuery:
       case ts.SyntaxKind.TypeOperator:
+        if (node.operator === ts.SyntaxKind.ReadonlyKeyword) return this.emit(node.type);
+        return this.emitComputedType(node);
+      // A function that tests a type answers with a flag.
+      case ts.SyntaxKind.TypePredicate: return node.assertsModifier ? 'void' : 'bool';
+      case ts.SyntaxKind.SatisfiesExpression: return this.emit(node.expression);
+      case ts.SyntaxKind.ModuleDeclaration:
+        return node.modifiers?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword) ? '' : this.emitChildren(node);
+      case ts.SyntaxKind.IntersectionType:
+      case ts.SyntaxKind.MappedType:
+      case ts.SyntaxKind.ConditionalType:
+      case ts.SyntaxKind.TupleType:
+      case ts.SyntaxKind.TypeQuery:
       case ts.SyntaxKind.IndexedAccessType:
       case ts.SyntaxKind.LiteralType: return this.emitComputedType(node);
       case ts.SyntaxKind.ThisType: return this.enclosingClassName(node) ?? 'this';
@@ -1737,13 +2763,16 @@ class Porter {
         return `Class<${this.emit(node.type)}>`;
       case ts.SyntaxKind.HeritageClause: return this.emitHeritage(node);
       case ts.SyntaxKind.ReturnStatement: return this.emitReturn(node);
+      case ts.SyntaxKind.MethodSignature: return this.emitMethodSignature(node);
       case ts.SyntaxKind.AwaitExpression: return this.emitAwait(node);
       case ts.SyntaxKind.Parameter: return this.emitParameter(node);
       case ts.SyntaxKind.MethodDeclaration:
+        if (ts.isObjectLiteralExpression(node.parent)) return this.emitMethodField(node);
+        return this.emitMethodDeclaration(node);
       case ts.SyntaxKind.GetAccessor: return this.emitMethodDeclaration(node);
       case ts.SyntaxKind.ArrayLiteralExpression: return this.emitArrayLiteral(node);
       case ts.SyntaxKind.Identifier: return this.emitIdentifier(node);
-      case ts.SyntaxKind.NullKeyword: return this.wantsNumber(node) ? 'NaN' : 'null';
+      case ts.SyntaxKind.NullKeyword: return this.wantsNumber(node) ? 'NaN' : this.wantsFlag(node) ? 'false' : 'null';
       case ts.SyntaxKind.StringLiteral:
       case ts.SyntaxKind.NoSubstitutionTemplateLiteral: return this.emitString(node);
       case ts.SyntaxKind.VariableStatement: return this.withFollowing(node, this.emitVariableStatement(node));
@@ -1773,11 +2802,18 @@ class Porter {
       case ts.SyntaxKind.TypeLiteral: return this.emitTypeLiteral(node);
       case ts.SyntaxKind.ObjectLiteralExpression: return this.emitObjectLiteral(node);
       case ts.SyntaxKind.ForInStatement: return this.emitForIn(node);
+      case ts.SyntaxKind.ForOfStatement: return this.emitForOf(node);
       case ts.SyntaxKind.DeleteExpression: return this.emitDelete(node);
       case ts.SyntaxKind.PropertyDeclaration: return this.emitPropertyDeclaration(node);
-      case ts.SyntaxKind.InterfaceDeclaration: return this.emitInterface(node);
+      case ts.SyntaxKind.InterfaceDeclaration: return this.emitMergedShape(node, node) ?? this.emitInterface(node);
       case ts.SyntaxKind.TypeAliasDeclaration:
         if (this.namedShapes.has(node)) return '';
+        if (this.facts.mergedAliases.has(node) || this.facts.merged.has(node.type)) return this.emitMergedShape(node, node.type);
+        if (ts.isIntersectionTypeNode(node.type) && !node.typeParameters) return this.emitIntersection(node);
+        if (ts.isTypeLiteralNode(node.type) && this.facts.literalTargets.has(this.checker.getTypeFromTypeNode(node.type).getSymbol())) {
+          const exported = node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ? 'export ' : '';
+          return `${exported}interface ${node.name.text} ${this.emitChildren(node.type)}`;
+        }
         return ts.isTypeLiteralNode(node.type) ? this.emitDataShape(node, node.type.members, true) : this.emitChildren(node);
       case ts.SyntaxKind.PropertyAssignment: return this.emitPropertyAssignment(node);
       case ts.SyntaxKind.SpreadElement:
@@ -1787,10 +2823,8 @@ class Porter {
         this.report(node, 'destructuring has no mechanical port; declare each name', true);
         return this.emitChildren(node);
       case ts.SyntaxKind.ExportDeclaration:
-        return node.moduleSpecifier ? this.withoutTypeMarks(node).replace(/^export\s+type\b/, 'export') : this.emitChildren(node);
-      case ts.SyntaxKind.TryStatement:
-        this.report(node, 'try/catch is not available; handle the failure another way', true);
-        return this.emitChildren(node);
+        return this.withoutTypeMarks(node).replace(/^export\s+type\b/, 'export');
+      case ts.SyntaxKind.TryStatement: return this.emitTry(node);
       case ts.SyntaxKind.EnumDeclaration: return this.withEnumMembers(node, this.emitChildren(node));
       case ts.SyntaxKind.ClassDeclaration:
         if (this.enclosingFunction(node) && !ts.isSourceFile(this.enclosingFunction(node))) {
@@ -1801,6 +2835,32 @@ class Porter {
     }
   }
 
+  // Nothing is caught here, so a `try` is its body and then its `finally`. A failure the catch was written for traps, or reads
+  // as missing where the library answers so; a catch the project's own `throw` reaches is left to a person.
+  emitTry(node) {
+    const throwers = throwersOf(this.program);
+    let thrown = false;
+    let leaves = false;
+    const visit = (child) => {
+      if (ts.isFunctionLike(child) || (ts.isTryStatement(child) && child.catchClause)) return;
+      if (ts.isThrowStatement(child)) thrown = true;
+      if (ts.isReturnStatement(child)) leaves = true;
+      if ((ts.isCallExpression(child) || ts.isNewExpression(child)) && throwers.has(this.checker.getResolvedSignature(child)?.declaration)) thrown = true;
+      ts.forEachChild(child, visit);
+    };
+    visit(node.tryBlock);
+    if (node.catchClause && thrown) {
+      this.report(node, 'this catch takes a throw of the project\'s own, which traps here; return the failure instead of throwing it', true);
+    } else if (node.catchClause) {
+      this.report(node, 'the catch block was dropped; what it caught traps here, or reads as missing');
+    }
+    if (node.finallyBlock && (leaves || (thrown && !node.catchClause))) {
+      this.report(node.finallyBlock, 'a return or a throw inside the try skips this finally block; run it before each', true);
+    }
+    const body = this.emit(node.tryBlock);
+    return node.finallyBlock ? `${body}\n${this.indentOf(node)}${this.emit(node.finallyBlock)}` : body;
+  }
+
   // { ...shape } copies the fields the literal does not set itself; any other spread is left to a person.
   emitSpread(node) {
     const source = node.expression;
@@ -1809,11 +2869,23 @@ class Porter {
       const set = new Set(node.parent.properties.map((property) => property.name?.getText(this.sf)));
       const fields = this.checker.getPropertiesOfType(type).filter((field) => !set.has(field.name));
       if (fields.length > 0 && this.isOwnShape(type)) {
-        return fields.map((field) => `${field.name}: ${this.emit(source)}.${field.name}`).join(', ');
+        return fields.map((field) => `${field.name}: ${this.shapeRead(type, field, `${this.emit(source)}.${field.name}`, source)}`).join(', ');
       }
     }
     this.report(node, 'spread has no mechanical port; write the elements out', true);
     return this.emitChildren(node);
+  }
+
+  // A field the shapes of a union type differently, read from one shape as the type that shape gives it.
+  shapeRead(type, field, read, at) {
+    const reader = this.mergedLoose(type, field.name) && this.jsonReader(this.checker.getTypeOfSymbolAtLocation(field, at));
+    return reader ? this.readJson(read, reader) : read;
+  }
+
+  // Whether an expression is a statement of its own, `void` before it or not.
+  isStatement(node) {
+    const holder = ts.isVoidExpression(node.parent) ? node.parent.parent : node.parent;
+    return ts.isExpressionStatement(holder);
   }
 
   // An object type whose every field the project itself declares.
@@ -1827,12 +2899,27 @@ class Porter {
   emitMergedLiteral(node) {
     if (!node.properties.some((property) => ts.isSpreadAssignment(property))) return null;
     const sources = [];
+    const params = [];
     for (const property of node.properties) {
       if (ts.isSpreadAssignment(property)) {
-        const full = this.checker.getTypeAtLocation(property.expression);
+        let spread = property.expression;
+        while (ts.isParenthesizedExpression(spread)) spread = spread.expression;
+        // ...(test && { a, b }) sets the fields only where the test holds.
+        if (ts.isBinaryExpression(spread) && spread.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+          && ts.isObjectLiteralExpression(spread.right) && this.isPureAccess(spread.left)
+          && spread.right.properties.every((p) => (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && ts.isIdentifier(p.name))) {
+          for (const inner of spread.right.properties) sources.push({ property: inner, condition: spread.left });
+          continue;
+        }
+        const full = this.checker.getTypeAtLocation(spread);
         const type = this.checker.getNonNullableType(full);
-        if (!this.isPureAccess(property.expression) || !this.isOwnShape(type)) return null;
-        sources.push({ spread: property.expression, type, nullable: full !== type });
+        if (!this.isOwnShape(type)) return null;
+        // A source that is not a plain name is worked out once, as the argument of a function that builds the object.
+        const param = this.isPureAccess(spread) ? null : `source${params.length + 1}`;
+        const name = param ? this.typeName(full, node) : null;
+        if (param && !name) return null;
+        if (param) params.push({ name: param, type: name, value: this.emit(spread) });
+        sources.push({ spread, read: param ?? this.emit(spread), type, nullable: full !== type });
       } else if ((ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)) && ts.isIdentifier(property.name)) {
         sources.push({ property });
       } else {
@@ -1849,11 +2936,15 @@ class Porter {
         const source = sources[i];
         if (source.property) {
           if (source.property.name.text !== name) continue;
-          return ts.isPropertyAssignment(source.property) ? this.emit(source.property.initializer) : this.emit(source.property.name);
+          const set = ts.isPropertyAssignment(source.property) ? this.emit(source.property.initializer) : this.emit(source.property.name);
+          if (!source.condition) return set;
+          const kind = this.typeName(this.checker.getTypeAtLocation(source.property.name), node, false);
+          const missing = kind === 'f64' ? 'NaN' : kind === 'bool' ? 'false' : kind === 'Json' ? 'Json.UNDEFINED' : 'null';
+          return `(${this.truthy(source.condition)} ? ${set} : ${value(name, i - 1) ?? missing})`;
         }
         const field = source.type.getProperty(name);
         if (!field) continue;
-        const access = `${this.emit(source.spread)}${source.nullable ? '?.' : '.'}${name}`;
+        const access = source.nullable ? `${source.read}?.${name}` : this.shapeRead(source.type, field, `${source.read}.${name}`, node);
         if (!source.nullable && !(field.flags & ts.SymbolFlags.Optional)) return access;
         // A field left out of this source already holds what the defaults before it say.
         const start = source.nullable ? null : this.shapeStart(field);
@@ -1877,7 +2968,12 @@ class Porter {
       }
       return null;
     };
-    return `{ ${[...names].map((name) => `${name}: ${value(name, sources.length - 1)}`).join(', ')} }`;
+    const literal = `{ ${[...names].map((name) => `${name}: ${value(name, sources.length - 1)}`).join(', ')} }`;
+    if (!params.length) return literal;
+    const wanted = this.checker.getContextualType(node);
+    const made = this.typeName(wanted && !(wanted.flags & LOOSE) ? this.checker.getNonNullableType(wanted) : this.checker.getTypeAtLocation(node), node);
+    if (!made) return null;
+    return `((${params.map((param) => `${param.name}: ${param.type}`).join(', ')}): ${made} => (${literal}))(${params.map((param) => param.value).join(', ')})`;
   }
 
   // An interface a class implements, with members it may leave out, is a base class with empty methods here.
@@ -1939,6 +3035,18 @@ class Porter {
       }
     }
     const bases = implemented ? implemented.types.filter((type) => this.isBaseInterface(symbolOf(type))) : [];
+    // A shape that took this class as its own, and is no interface, is the class, which does not implement itself.
+    const taken = (type) => {
+      const decl = symbolOf(type)?.declarations?.[0];
+      return !!decl && ts.isTypeAliasDeclaration(decl) && ts.isTypeLiteralNode(decl.type)
+        && !this.facts.literalTargets.has(this.checker.getTypeFromTypeNode(decl.type).getSymbol())
+        && !decl.type.members.every((member) => ts.isMethodSignature(member))
+        && this.givenClass(decl.type) === node.parent.name?.text;
+    };
+    if (node === implemented && bases.length === 0 && implemented.types.some(taken)) {
+      const kept = implemented.types.filter((type) => !taken(type)).map((type) => this.emit(type));
+      return kept.length > 0 ? `implements ${kept.join(', ')}` : '';
+    }
     if (bases.length === 0) return this.emitStructuralBase(node, extended) ?? this.emitChildren(node);
     const base = bases[0];
     const parent = symbolOf(base).declarations.find((d) => ts.isInterfaceDeclaration(d)).heritageClauses?.[0]?.types[0];
@@ -2015,13 +3123,48 @@ class Porter {
     return !constructor || constructor.parameters.every((p) => p.questionToken || p.initializer);
   }
 
+  // There are no overloads here: an interface keeps the first signature of a method.
+  emitMethodSignature(node) {
+    const name = node.name.getText(this.sf);
+    const first = node.parent.members.find((m) => ts.isMethodSignature(m) && m.name.getText(this.sf) === name);
+    if (first === node && node.questionToken) {
+      this.report(node, `'${name}' is a method every implementer has here; one that had none needs an empty one`);
+      return this.emitChildren(node).replace(`${name}?`, name);
+    }
+    if (first === node) return this.emitChildren(node);
+    this.report(node, `'${name}' is overloaded; the interface keeps its first signature`);
+    return '';
+  }
+
   emitReturn(node) {
     const fn = this.enclosingFunction(node);
+    // A comparator answers with a whole number here.
+    if (node.expression && this.isSortComparator(fn)) return `return <i32>Math.sign(${this.emit(node.expression)});`;
     if (!this.loopBodies.has(fn)) {
       const value = node.expression;
       const made = value && this.emitMadePromise(value);
       if (made) return made;
       if (value && this.checker.getTypeAtLocation(value).flags & ts.TypeFlags.Void) return `{ ${this.emit(value)}; return; }`;
+      // An async function answers with a value, so a promise in one arm of what it returns is awaited there.
+      const isAsync = fn?.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
+      const isPromise = (arm) => this.checker.getTypeAtLocation(arm).getSymbol()?.name === 'Promise';
+      if (isAsync && value && ts.isConditionalExpression(value) && isPromise(value.whenTrue) !== isPromise(value.whenFalse)) {
+        const arm = (part) => (isPromise(part) ? `await ${this.emit(part)}` : this.emit(part));
+        return `{ if (${this.emit(value.condition)}) return ${arm(value.whenTrue)}; return ${arm(value.whenFalse)}; }`;
+      }
+      // A list of items that are all there, handed back as one whose items may be missing.
+      const wanted = value && fn?.type ? this.checker.getTypeFromTypeNode(fn.type) : null;
+      const given = value ? this.checker.getTypeAtLocation(value) : null;
+      if (wanted && this.checker.isArrayType(wanted) && this.checker.isArrayType(given) && !ts.isArrayLiteralExpression(value)
+        && this.hasGaps(wanted) && !this.hasGaps(given)) {
+        const item = this.typeName(this.checker.getTypeArguments(given)[0], node);
+        if (item && item !== 'f64' && item !== 'bool' && !item.endsWith('?') && this.usePixi('gapped')) return `return gapped<${item}>(${this.emit(value)});`;
+      }
+      // And a promise of a value handed back whole is awaited for the value.
+      if (isAsync && value && !ts.isAwaitExpression(value) && isPromise(value)
+        && !(this.checker.getAwaitedType(this.checker.getTypeAtLocation(value)).flags & ts.TypeFlags.Void)) {
+        return `return await ${this.emit(value)};`;
+      }
       return this.emitChildren(node);
     }
     for (let current = node.parent; current !== fn; current = current.parent) {
@@ -2056,7 +3199,9 @@ class Porter {
     if (!ts.isBinaryExpression(node) || node.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return null;
     const { left, right } = node;
     if (!ts.isArrayLiteralExpression(left) || !ts.isArrayLiteralExpression(right) || left.elements.length !== right.elements.length) return null;
-    if (![...left.elements, ...right.elements].every((element) => this.isPureAccess(element))) return null;
+    const plain = (element) => this.isPureAccess(element) || (ts.isElementAccessExpression(element) && this.isPureAccess(element.expression)
+      && (this.isPureAccess(element.argumentExpression) || ts.isNumericLiteral(element.argumentExpression)));
+    if (![...left.elements, ...right.elements].every(plain)) return null;
     const reads = right.elements.map((element, index) => `const swap${index}_ = ${this.emit(element)};`);
     const writes = left.elements.map((element, index) => `${this.emit(element)} = swap${index}_;`);
     return `{ ${[...reads, ...writes].join(' ')} }`;
@@ -2073,8 +3218,17 @@ class Porter {
     const parts = node.types.filter((t) => !(ts.isLiteralTypeNode(t) && t.literal.kind === ts.SyntaxKind.NullKeyword)
       && t.kind !== ts.SyntaxKind.UndefinedKeyword);
     const nullable = parts.length !== node.types.length;
-    if (parts.some((t) => t.kind === ts.SyntaxKind.AnyKeyword)) return this.emit(parts.find((t) => t.kind === ts.SyntaxKind.AnyKeyword));
+    const loose = parts.find((t) => t.kind === ts.SyntaxKind.AnyKeyword || t.kind === ts.SyntaxKind.UnknownKeyword);
+    if (loose) return this.emit(loose);
+    if (this.isLoose(this.checker.getTypeFromTypeNode(node))) {
+      this.usePixi('Json');
+      return 'Json';
+    }
     const names = [...new Set(parts.map((t) => (ts.isLiteralTypeNode(t) && ts.isStringLiteral(t.literal) ? 'string' : this.emit(t))))];
+    if (names.length === 2 && names.includes('void') && names.includes('Promise<void>')) {
+      this.report(node, 'nothing or a promise of nothing is nothing here; a promise answered is not handed on');
+      return 'void';
+    }
     if (names.length !== 1) {
       const resolved = this.typeName(this.checker.getTypeFromTypeNode(node), node, true, this.typeHint(node));
       if (resolved) return resolved;
@@ -2087,10 +3241,31 @@ class Porter {
 
   // A type TypeScript works out, such as `typeof x` or `keyof T`, written as what it comes to.
   emitComputedType(node) {
-    const name = this.typeName(this.checker.getTypeFromTypeNode(node), node, true, this.typeHint(node));
+    const type = this.checker.getTypeFromTypeNode(node);
+    const name = this.typeName(type, node, true, this.typeHint(node));
     if (name) return name;
-    this.report(node, `'${node.getText(this.sf)}' has no AnimaScript equivalent; name the type`, true);
-    return node.getText(this.sf);
+    const standIn = this.standIn(type, node);
+    this.report(node, `'${node.getText()}' has no AnimaScript equivalent; took '${standIn}', name the type`, true);
+    return standIn;
+  }
+
+  // What is written for a type with no port, so the file still reads: the first part of it that has a name, or a Json.
+  standIn(type, at) {
+    const parts = type.isUnionOrIntersection() ? type.types : [];
+    for (const part of parts) {
+      const name = this.typeName(part, at, true, this.typeHint(at));
+      if (name && name !== 'void') return name;
+    }
+    this.usePixi('Json');
+    return 'Json';
+  }
+
+  // `#name` is a private member called `name`, or `name_` where the class already has one by that name.
+  privateName(node) {
+    const name = node.text.slice(1);
+    const owner = this.checker.getSymbolAtLocation(node)?.declarations?.[0]?.parent;
+    const taken = owner && ts.isClassLike(owner) && this.checker.getTypeAtLocation(owner).getProperty(name);
+    return taken ? `${name}_` : name;
   }
 
   enclosingClassName(node) {
@@ -2136,9 +3311,20 @@ class Porter {
       return `${this.slice(node.getStart(this.sf), node.name.end)}: ${this.nullable(this.emit(node.type))}${
         node.initializer ? ` = ${this.emit(node.initializer)}` : ''}`;
     }
+    if (!ts.isIdentifier(node.name)) return this.patternParameterText(node);
     const text = this.plainParameterText(node);
     // A parameter a nested function writes to arrives under another name and is boxed in the body.
     return this.isBoxedParameter(node) ? text.replace(new RegExp(`\\b${node.name.text}\\b`), `${node.name.text}_`) : text;
+  }
+
+  // A destructured parameter arrives whole under a name of its own, and the body reads its fields from it.
+  patternParameterText(node) {
+    const type = node.type ? this.emit(node.type) : this.typeName(this.checker.getTypeAtLocation(node), node);
+    if (!type || !this.unpack(node.name, '', [])) {
+      this.report(node, 'a destructured parameter has no mechanical port; take the object and read its fields', true);
+      return node.getText(this.sf);
+    }
+    return `${this.unpackedName(node.parent, node)}: ${type}${node.initializer ? ` = ${this.emit(node.initializer)}` : ''}`;
   }
 
   isBoxedParameter(node) {
@@ -2147,6 +3333,11 @@ class Porter {
 
   plainParameterText(node) {
     if (ts.isIdentifier(node.name) && node.dotDotDotToken && node.type) return `${node.name.text}: ${this.emit(node.type)}`;
+    const later = this.laterDefault(node);
+    if (later) {
+      const start = this.slice(node.getStart(this.sf), node.name.end);
+      return later === 'f64' ? `${start}: f64 = NaN` : `${start}_: ${later}? = null`;
+    }
     if (!ts.isIdentifier(node.name) || node.dotDotDotToken || (node.type && !node.questionToken)) {
       return this.emitChildren(node);
     }
@@ -2159,6 +3350,23 @@ class Porter {
     if (node.initializer) return `${head}: ${type} = ${this.emit(node.initializer)}`;
     if (!node.questionToken) return `${head}: ${type}`;
     return this.optionalFieldLine(head, type, '').slice(0, -1);
+  }
+
+  // The type of a parameter whose default must wait for the body, as it reads another parameter.
+  laterDefault(param) {
+    if (!ts.isIdentifier(param.name) || !param.initializer || param.dotDotDotToken || !this.readsParameter(param)) return null;
+    const type = param.type ? this.emit(param.type) : this.typeName(this.checker.getTypeAtLocation(param), param);
+    return type === 'f64' || (type && !type.endsWith('?') && this.defaultValue(type) === 'null') ? type : null;
+  }
+
+  readsParameter(param) {
+    let reads = false;
+    const visit = (node) => {
+      if (ts.isIdentifier(node) && !this.isDeclarationName(node) && param.parent.parameters.includes(this.symbolOf(node)?.valueDeclaration)) reads = true;
+      ts.forEachChild(node, visit);
+    };
+    if (param.initializer) visit(param.initializer);
+    return reads;
   }
 
   emitUntil(node, stop) {
@@ -2180,8 +3388,14 @@ class Porter {
       return abstract || !ts.isClassLike(node.parent) ? this.emitChildren(node) : '';
     }
     if (!inObject && !ts.isClassLike(node.parent)) return this.emitChildren(node);
-    if (ts.isSetAccessor(node) || !ts.isIdentifier(node.name)) return this.emitChildren(node);
-    const head = this.slice(node.getStart(this.sf), node.name.end);
+    if (ts.isSetAccessor(node) || !(ts.isIdentifier(node.name) || ts.isPrivateIdentifier(node.name))) return this.emitChildren(node);
+    // A generic method cannot be overridden here, so the library's destroy calls onDestroy for a subclass to override.
+    if (node.name.text === 'destroy' && this.baseClassOf(node) && ts.isClassLike(node.parent)) {
+      const head = this.slice(node.getStart(this.sf), node.name.getStart(this.sf));
+      this.usePixi('DestroyOptions');
+      return `${head}onDestroy(${node.parameters[0]?.name.getText(this.sf) ?? '_options'}: DestroyOptions?): void ${this.emit(node.body)}`;
+    }
+    const head = this.slice(node.getStart(this.sf), node.name.getStart(this.sf)) + this.emit(node.name);
     const params = [...node.parameters.map((p) => this.emit(p)), ...this.overriddenParameters(node)].join(', ');
     let result = node.type ? this.emit(node.type) : null;
     if (!result) {
@@ -2191,6 +3405,16 @@ class Porter {
       if (result === 'void') result = null;
     }
     return `${head}${this.typeParameterList(node)}(${params})${result ? `: ${result}` : ''} ${this.emit(node.body)}`;
+  }
+
+  // A method written in an object literal is a field that holds a function.
+  emitMethodField(node) {
+    if (!ts.isIdentifier(node.name) || this.usesThis(node)) {
+      this.report(node, 'this member has no mechanical port; write it as a field or a method', true);
+      return this.emitChildren(node);
+    }
+    const isAsync = node.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) ? 'async ' : '';
+    return `${node.name.text}: ${isAsync}(${this.emitParameters(node, { contextual: false })}): ${this.returnTypeOf(node)} => ${this.emit(node.body)}`;
   }
 
   // The parameters a method leaves out of the one it overrides, which AnimaScript wants written.
@@ -2232,10 +3456,31 @@ class Porter {
   }
 
   // [...a, b] is a.concat([b]) here.
+  // Whether a type is a tuple of more than one type that the library has a class for.
+  isMixedTuple(type) {
+    const bare = type && this.checker.getNonNullableType(type);
+    if (!bare || !this.checker.isTupleType(bare)) return false;
+    const elements = this.checker.getTypeArguments(bare);
+    return !!TUPLE_CLASSES[elements.length] && new Set(elements.map((t) => this.typeName(t, this.sf, false))).size > 1;
+  }
+
   emitArrayLiteral(node) {
-    if (!node.elements.some((element) => ts.isSpreadElement(element))) return this.emitChildren(node);
+    const wanted = this.checker.getContextualType(node);
+    if (this.isMixedTuple(wanted) && this.checker.getTypeArguments(this.checker.getNonNullableType(wanted)).length === node.elements.length) {
+      const made = this.typeName(this.checker.getNonNullableType(wanted), node);
+      if (made) return `new ${made}(${node.elements.map((element) => this.emit(element)).join(', ')})`;
+    }
+    if (!node.elements.some((element) => ts.isSpreadElement(element))) {
+      const item = this.checker.isArrayType(this.checker.getTypeAtLocation(node)) ? this.checker.getTypeArguments(this.checker.getTypeAtLocation(node))[0] : null;
+      const texts = !!item?.isUnion() && item.types.some((t) => t.flags & ts.TypeFlags.StringLike) && item.types.some((t) => t.flags & ts.TypeFlags.NumberLike)
+        && item.types.every((t) => t.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike));
+      // A list of text and numbers is a list of text here.
+      if (texts) return `[${node.elements.map((element) => (this.isNumber(element) ? this.asText(element) : this.emit(element))).join(', ')}]`;
+      return this.emitChildren(node);
+    }
     const parts = [];
     let run = [];
+    let fresh = false;
     const flush = () => {
       if (run.length > 0) parts.push(`[${run.join(', ')}]`);
       run = [];
@@ -2246,10 +3491,14 @@ class Porter {
         continue;
       }
       flush();
-      parts.push(this.parenthesized(element.expression));
+      const kind = this.checker.getTypeAtLocation(element.expression).getSymbol()?.name;
+      // A Set's items and a Map's keys or values are already a list of their own here.
+      if (kind === 'Set') parts.push(`${this.emit(element.expression)}.values()`);
+      else parts.push(this.parenthesized(element.expression));
+      if (kind === 'Set' || kind === 'MapIterator' || kind === 'SetIterator' || kind === 'IterableIterator') fresh = true;
     }
     flush();
-    if (parts.length === 1) return `${parts[0]}.slice()`;
+    if (parts.length === 1) return fresh ? parts[0] : `${parts[0]}.slice()`;
     return parts[0] + parts.slice(1).map((part) => `.concat(${part})`).join('');
   }
 
@@ -2257,6 +3506,18 @@ class Porter {
     const name = node.text;
     if (this.isDeclarationName(node)) return name;
     const symbol = this.symbolOf(node);
+    if (this.jsonImports.has(this.checker.getSymbolAtLocation(node))) return `${this.jsonImports.get(this.checker.getSymbolAtLocation(node))}()`;
+    if (this.assetImports.has(this.checker.getSymbolAtLocation(node))) return `'${this.assetImports.get(this.checker.getSymbolAtLocation(node))}'`;
+    if (this.textImports.has(this.checker.getSymbolAtLocation(node))) return `${this.textImports.get(this.checker.getSymbolAtLocation(node))}()`;
+    // A class of the page that a value is tested against is the library's class for it.
+    if (ts.isBinaryExpression(node.parent) && node.parent.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword && node.parent.right === node
+      && TYPE_NAMES.has(node.text) && !this.checker.getSymbolAtLocation(node)?.declarations?.some((d) => this.isOwnFile(d.getSourceFile()))
+      && this.usePixi(TYPE_NAMES.get(node.text))) return TYPE_NAMES.get(node.text);
+    if (this.libraryAliases.has(this.checker.getSymbolAtLocation(node))) {
+      this.usePixi(this.libraryAliases.get(this.checker.getSymbolAtLocation(node)));
+      return this.libraryAliases.get(this.checker.getSymbolAtLocation(node));
+    }
+    if (this.literalCaptures?.has(symbol)) return `this.${name}${this.boxed.has(symbol) ? '.value' : ''}`;
     const passed = classValue(node, this.checker);
     if (passed && this.isOwnFile(passed.valueDeclaration.getSourceFile())) {
       if (!this.isConstructible(passed.valueDeclaration)) {
@@ -2277,18 +3538,37 @@ class Porter {
       this.useLocal(`${named.name}Members`, home);
       return `${named.name}Members`;
     }
+    if (symbol && this.selfMade.has(symbol)) {
+      const type = this.typeName(this.checker.getTypeAtLocation(node), node, false);
+      return `${name}.value${type && this.defaultValue(type) === 'null' && !type.endsWith('?') ? '!' : ''}`;
+    }
     if (symbol && this.boxed.has(symbol)) return `${name}.value`;
     if (symbol && this.methodOf.has(symbol)) return this.emitMethodUse(node, symbol);
+    const wrapped = this.wrappedForSlot(node);
+    if (wrapped) return wrapped;
     if (symbol && this.fields.has(symbol)) return this.memberName(name);
     if (!symbol?.declarations?.some((d) => d.getSourceFile() === this.sf) && libExports().has(name)
       && !this.pixiImports.has(name) && !ts.isPropertyAccessExpression(node.parent)) {
       this.extraPixi.add(name);
     }
-    if ((name === 'window' || name === 'document') && !symbol?.declarations?.some((d) => d.getSourceFile() === this.sf)) {
+    if (['window', 'document', 'performance', 'localStorage', 'sessionStorage', 'globalThis'].includes(name) && !symbol?.declarations?.some((d) => d.getSourceFile() === this.sf)) {
       this.extraPixi.add(name);
     }
-    if (name === 'undefined') return this.wantsNumber(node) ? 'NaN' : 'null';
-    return name;
+    if (name === 'undefined') return this.wantsNumber(node) ? 'NaN' : this.wantsFlag(node) ? 'false' : 'null';
+    return this.narrowedTo(node, symbol) ?? name;
+  }
+
+  // A name read for a member only the class an `instanceof` test showed has, as that class.
+  narrowedTo(node, symbol) {
+    const access = node.parent;
+    const decl = symbol?.valueDeclaration;
+    if (!decl || !ts.isPropertyAccessExpression(access) || access.expression !== node || !(ts.isVariableDeclaration(decl) || ts.isParameter(decl))) return null;
+    const declared = this.checker.getNonNullableType(this.checker.getTypeOfSymbolAtLocation(symbol, decl));
+    const here = this.checker.getNonNullableType(this.checker.getTypeAtLocation(node));
+    if (here === declared || !this.isClassType(here) || !this.isClassType(declared) || declared.getProperty(access.name.text)
+      || !here.getProperty(access.name.text) || this.inInstanceofBranch(node, symbol)) return null;
+    const shown = this.typeName(here, node);
+    return shown ? `(${node.text} as ${shown})` : null;
   }
 
   memberName(name) {
@@ -2323,6 +3603,19 @@ class Porter {
     return /ColorSource|FillInput|StrokeInput|FillStyle|TextStyleFill|Color\b/.test(described);
   }
 
+  // Whether a literal is what a mapping function returns for a list of the library's gradient stops.
+  returnsStop(literal) {
+    let holder = literal.parent;
+    while (ts.isParenthesizedExpression(holder)) holder = holder.parent;
+    if (ts.isReturnStatement(holder)) holder = ts.findAncestor(holder, ts.isFunctionLike);
+    return !!holder && ts.isArrowFunction(holder) && this.returnTypeOf(holder) === 'ColorStop';
+  }
+
+  // A colour written as text that is only known when the program runs.
+  isRuntimeColor(node) {
+    return this.isString(node) && !ts.isStringLiteralLike(node) && !ts.isConditionalExpression(node) && this.isColorContext(node);
+  }
+
   emitString(node) {
     if (this.isColorContext(node)) {
       const color = cssColor(node.text);
@@ -2354,8 +3647,9 @@ class Porter {
   // A class field says its type where the value alone would read as a whole number.
   emitPropertyDeclaration(node) {
     const init = node.initializer;
-    if (!ts.isIdentifier(node.name)) return this.emitChildren(node);
-    const head = this.slice(node.getStart(this.sf), node.name.end);
+    if (!ts.isIdentifier(node.name) && !ts.isPrivateIdentifier(node.name)) return this.emitChildren(node);
+    const name = this.emit(node.name);
+    const head = this.slice(node.getStart(this.sf), node.name.getStart(this.sf)) + name;
     if (node.type) {
       // A number left unset reads as NaN, which is how the code asks whether it was given; unset text reads as empty.
       const checked = this.checker.getNonNullableType(this.checker.getTypeAtLocation(node.name)).flags;
@@ -2365,27 +3659,92 @@ class Porter {
     }
     if (!init) return this.emitChildren(node);
     const type = this.isNumber(init) ? this.enumName(this.checker.getTypeAtLocation(node.name)) ?? 'f64'
-      : this.typeName(this.checker.getTypeAtLocation(node.name), node, true, node.name.text) ?? this.expressionType(init, node.name.text);
+      : this.typeName(this.checker.getTypeAtLocation(node.name), node, true, name) ?? this.expressionType(init, name);
     if (!type) {
-      this.report(node, `could not infer the type of '${node.name.text}'; annotate it`, true);
+      this.report(node, `could not infer the type of '${name}'; annotate it`, true);
       return this.emitChildren(node);
     }
     return `${head}: ${type} =${this.full(init)};`;
   }
 
+  // A union of shapes told apart by a field is one class with the fields of them all, and each shape is a name for it.
+  emitMergedShape(node, shape) {
+    const group = this.facts.mergedAliases.get(node) ?? this.facts.merged.get(shape);
+    if (!group) return null;
+    const exported = node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ? 'export ' : '';
+    if (group.owner !== node) {
+      this.useLocal(group.name, group.file);
+      return `${exported}type ${node.name.text} = ${group.name};`;
+    }
+    const fields = new Map();
+    for (const type of group.types) {
+      for (const property of type.getProperties()) {
+        const optional = !!(property.flags & ts.SymbolFlags.Optional);
+        const declared = this.checker.getTypeOfSymbolAtLocation(property, node);
+        const name = group.loose.has(property.name) ? 'Json'
+          : this.typeName(optional ? this.checker.getNonNullableType(declared) : declared, node, true, property.name);
+        if (name === 'Json') this.usePixi('Json');
+        const field = fields.get(property.name) ?? { type: name, optional: false };
+        if (!name || name !== field.type) {
+          this.report(node, `the shapes of this union type '${property.name}' differently; give it one type`, true);
+        }
+        field.optional ||= optional;
+        fields.set(property.name, field);
+      }
+    }
+    const indent = this.indentOf(node) + ' '.repeat(this.unit);
+    const lines = [...fields].map(([name, field]) => (field.optional ? this.optionalFieldLine(name, field.type ?? 'f64', indent)
+      : this.fieldLine(name, field.type ?? 'f64', indent)));
+    return `${exported}class ${node.name.text} {\n${lines.join('\n')}\n${this.indentOf(node)}}`;
+  }
+
   // An interface that only holds data becomes a class, so object literals can build it.
+  // A project type called Point that holds an x and a y and nothing else is the library's Point.
+  isLibraryPoint(symbol) {
+    const decl = symbol?.name === 'Point' ? symbol.declarations?.[0] : null;
+    const members = !decl ? null : ts.isInterfaceDeclaration(decl) && !decl.heritageClauses ? decl.members
+      : ts.isTypeAliasDeclaration(decl) && ts.isTypeLiteralNode(decl.type) ? decl.type.members : null;
+    return !!members && members.length === 2 && members.every((m) => ts.isPropertySignature(m) && !m.questionToken
+      && m.type?.kind === ts.SyntaxKind.NumberKeyword) && members.map((m) => m.name.getText()).sort().join() === 'x,y';
+  }
+
   emitDataShape(node, members, eligible) {
     const name = node.name.text;
-    const implemented = new RegExp(`implements[^{]*\\b${name}\\b`).test(this.text);
-    if (!eligible || implemented || members.length === 0
-      || !members.every((m) => ts.isPropertySignature(m) && m.type && ts.isIdentifier(m.name) && !ts.isFunctionTypeNode(m.type))) {
+    if (this.isLibraryPoint(this.checker.getSymbolAtLocation(node.name))) {
+      this.usePixi('Point');
+      return "// Point is the library's Point.";
+    }
+    // A file's own name for a shape another file declares unnamed is that file's class.
+    const isExported = node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+    const shared = isExported ? null : this.facts.sharedShapes.get(shapeSignature(this.checker.getTypeAtLocation(node.name), this.checker));
+    if (shared && shared.file !== this.sf) {
+      this.useLocal(shared.name, shared.file);
+      return `type ${name} = ${shared.name};`;
+    }
+    const implemented = new RegExp(`implements[^{]*\\b${name}\\b`).test(this.text)
+      || this.facts.implemented.has(this.checker.getSymbolAtLocation(node.name));
+    // A named object type a class implements is an interface.
+    if (implemented && ts.isTypeAliasDeclaration(node) && !node.typeParameters && members.every((m) => ts.isMethodSignature(m))) {
+      return `${isExported ? 'export ' : ''}interface ${name} ${this.emitChildren(node.type)}`;
+    }
+    // An interface with methods stays one unless the project makes it from an object literal.
+    const made = members.every((m) => ts.isPropertySignature(m)) || this.facts.literalMade.has(this.checker.getSymbolAtLocation(node.name));
+    if (!eligible || implemented || !made || members.length === 0 || node.typeParameters
+      || !members.every((m) => (ts.isPropertySignature(m) || ts.isMethodSignature(m)) && m.type && ts.isIdentifier(m.name))) {
       return this.emitChildren(node);
     }
     const exported = node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ? 'export ' : '';
     const indent = this.indentOf(node) + ' '.repeat(this.unit);
     const partial = this.facts.partial.has(this.checker.getTypeAtLocation(node.name));
-    const lines = members.map((m) => {
-      const type = this.emit(m.type);
+    const first = new Set();
+    const lines = members.filter((m) => {
+      const overload = first.has(m.name.text);
+      if (overload) this.report(m, `'${m.name.text}' is overloaded; the field takes its first signature`);
+      first.add(m.name.text);
+      return !overload;
+    }).map((m) => {
+      // A method no class implements is a field that holds a function, which an object literal can set.
+      const type = ts.isMethodSignature(m) ? `(${m.parameters.map((p) => this.emit(p)).join(', ')}) => ${this.emit(m.type)}` : this.emit(m.type);
       // Taken with fields left out, a number left out reads as missing.
       const missing = m.questionToken || (partial && type === 'f64');
       return missing ? this.optionalFieldLine(m.name.text, type, indent) : this.fieldLine(m.name.text, type, indent);
@@ -2398,7 +3757,11 @@ class Porter {
     const mixed = (this.isString(node.whenTrue) && this.isNumber(node.whenFalse))
       || (this.isNumber(node.whenTrue) && this.isString(node.whenFalse));
     if (!mixed) return this.emitChildren(node);
-    return `${this.emit(node.condition)} ? ${this.asText(node.whenTrue)} : ${this.asText(node.whenFalse)}`;
+    // A colour is a number here, so the text arm is the one read.
+    const arm = this.isColorContext(node) && this.usePixi('colorOf')
+      ? (value) => (this.isNumber(value) || ts.isStringLiteralLike(value) ? this.emit(value) : `colorOf(${this.emit(value)})`)
+      : (value) => this.asText(value);
+    return `${this.emit(node.condition)} ? ${arm(node.whenTrue)} : ${arm(node.whenFalse)}`;
   }
 
   emitAs(node) {
@@ -2409,11 +3772,16 @@ class Porter {
     }
     let inner = node.expression;
     while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
+    // A name the checker cannot find reads as `any`, and stays the cast the code wrote.
+    if (this.isLoose(this.checker.getTypeFromTypeNode(type)) && !(this.checker.getTypeFromTypeNode(type).flags & ts.TypeFlags.Any)) return this.emit(node.expression);
+    let cast = inner;
+    while (ts.isAsExpression(cast) || ts.isParenthesizedExpression(cast)) cast = cast.expression;
+    if (this.isJsonAtHeart(cast) && this.jsonReader(this.checker.getTypeFromTypeNode(type))) return this.emit(node.expression);
     if (this.filtersGaps(inner)) return this.emit(inner);
     const given = this.checker.getTypeAtLocation(inner);
     // Text cast to a narrower kind of text is the same text, and a missing one stays missing where a cast would trap.
     const isText = (t) => !!(t.flags & ts.TypeFlags.StringLike) || (t.isUnion() && t.types.every((member) => member.flags & ts.TypeFlags.StringLike));
-    if (isText(this.checker.getTypeFromTypeNode(type)) && isText(this.checker.getNonNullableType(given))) return this.emit(node.expression);
+    if (isText(this.checker.getNonNullableType(this.checker.getTypeFromTypeNode(type))) && isText(this.checker.getNonNullableType(given))) return this.emit(node.expression);
     // A class cast to an interface it does not name is the code's word for it, which AnimaScript takes only unchecked.
     const wantedType = this.checker.getTypeFromTypeNode(type);
     while (ts.isAsExpression(inner) || ts.isParenthesizedExpression(inner)) inner = inner.expression;
@@ -2424,7 +3792,8 @@ class Porter {
     }
     if (ts.isArrayTypeNode(type) && this.checker.isArrayType(given)) {
       const wanted = this.checker.getTypeFromTypeNode(type.elementType);
-      if (this.hasGaps(given) && wanted === this.checker.getNonNullableType(wanted)) {
+      if (this.hasGaps(given) && wanted === this.checker.getNonNullableType(wanted)
+        && !(wanted.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike))) {
         this.usePixi('compact');
         return `compact<${this.emit(type.elementType)}>(${this.emit(inner)})`;
       }
@@ -2479,12 +3848,33 @@ class Porter {
     return type.getSymbol()?.name === 'FillGradient' ? `fillGradient: ${this.emit(init)}` : null;
   }
 
+  // Whether a field of a union's class holds a Json, its shapes typing it differently; `object` is a value of the union.
+  mergedLoose(object, name) {
+    let type = object ? this.checker.getNonNullableType(object) : null;
+    if (type?.isUnion()) type = type.types.find((t) => this.facts.merged.has(t.getSymbol()?.declarations?.[0]));
+    return !!this.facts.merged.get(type?.getSymbol()?.declarations?.[0])?.loose.has(name);
+  }
+
   emitPropertyAssignment(node) {
     const init = node.initializer;
+    if (ts.isIdentifier(node.name) && ts.isObjectLiteralExpression(node.parent)
+      && (this.mergedLoose(this.checker.getContextualType(node.parent), node.name.text) || this.mergedLoose(this.declaredContext(node.parent), node.name.text))) {
+      return `${node.name.text}: ${this.toJson(init)}`;
+    }
+    // A gradient stop keeps the alpha its colour text carries.
+    const stop = ts.isIdentifier(node.name) && node.name.text === 'color' && ts.isObjectLiteralExpression(node.parent)
+      && ['offset', 'alpha'].map((name) => node.parent.properties.some((p) => p.name?.getText(this.sf) === name)).join() === 'true,false';
+    if (stop && ts.isStringLiteralLike(init) && this.isColorContext(init)) {
+      const color = cssColor(init.text);
+      if (color && color.alpha !== 1) return `color: 0x${color.rgb.toString(16).padStart(6, '0')}, alpha: ${color.alpha}`;
+    }
     // A colour put together at run time is parsed there.
-    if (ts.isIdentifier(node.name) && this.isString(init) && !ts.isStringLiteralLike(init) && this.isColorContext(init)) {
+    if (ts.isIdentifier(node.name) && (this.isRuntimeColor(init) || (stop && this.isString(init) && this.returnsStop(node.parent)))) {
       this.usePixi('colorOf');
-      return `${node.name.text}: colorOf(${this.emit(init)})`;
+      const text = this.emit(init);
+      if (!stop) return `${node.name.text}: colorOf(${text})`;
+      this.usePixi('alphaOf');
+      return `color: colorOf(${text}), alpha: alphaOf(${text})`;
     }
     if (ts.isIdentifier(node.name) && node.name.text === 'tagStyles' && ts.isObjectLiteralExpression(init)) {
       this.usePixi('Dict');
@@ -2562,39 +3952,152 @@ class Porter {
         lines.push(`${this.declarationKeyword(decl, keyword)} ${this.emit(decl)};`);
         continue;
       }
-      const elements = decl.name.elements;
       const init = decl.initializer;
-      const simple = init && elements.every((e) => ts.isBindingElement(e) && ts.isIdentifier(e.name)
-        && !e.dotDotDotToken && !e.initializer && (!e.propertyName || ts.isIdentifier(e.propertyName)));
-      if (!simple) return null;
+      if (!init) return null;
+      const names = this.boundNames(decl.name);
       let source = this.emit(init);
       if (!this.isPureAccess(init)) {
-        if (elements.length > 1) {
-          const temp = `${elements[0].name.text}Source`;
+        if (names.length > 1) {
+          const temp = `${names[0]}Source`;
           lines.push(`const ${temp} = ${source};`);
           source = temp;
         } else if (!ts.isCallExpression(init)) {
           source = `(${source})`;
         }
       }
-      elements.forEach((element, index) => {
-        const name = element.name.text;
-        const access = ts.isObjectBindingPattern(decl.name)
-          ? `${source}.${(element.propertyName ?? element.name).text}` : `${source}[${index}]`;
-        const symbol = this.checker.getSymbolAtLocation(element.name);
-        // Only a boxed name writes its type out, and so needs it imported.
-        const type = this.typeName(this.checker.getTypeAtLocation(element.name), element, !!symbol && this.boxed.has(symbol), name);
-        if (symbol && this.fields.has(symbol)) {
-          lines.push(`${this.memberName(name)} = ${access};`);
-        } else if (symbol && this.boxed.has(symbol)) {
-          this.useRive('rive/box', 'Box');
-          lines.push(`const ${name} = new Box<${type ?? 'f64'}>(${access});`);
-        } else {
-          lines.push(`${keyword} ${name}${type === 'f64' ? ': f64' : ''} = ${access};`);
-        }
-      });
+      if (!this.bindPattern(decl.name, source, keyword, lines, this.isJson(init))) return null;
     }
     return lines.join(`\n${this.indentOf(node)}`);
+  }
+
+  boundNames(pattern) {
+    return pattern.elements.flatMap((element) => (ts.isOmittedExpression(element) ? []
+      : ts.isIdentifier(element.name) ? [element.name.text] : this.boundNames(element.name)));
+  }
+
+  // One declaration for each name a pattern binds, read from `source`, or null where a part of it has no port.
+  bindPattern(pattern, source, keyword, lines, json = false) {
+    const listed = ts.isArrayBindingPattern(pattern);
+    const tuple = listed && !json && this.isMixedTuple(this.checker.getTypeAtLocation(pattern));
+    for (const [index, element] of pattern.elements.entries()) {
+      if (ts.isOmittedExpression(element)) continue;
+      if (tuple) {
+        if (element.dotDotDotToken || element.initializer) return null;
+        const place = `${source}.${TUPLE_FIELDS[index]}`;
+        if (ts.isIdentifier(element.name)) lines.push(this.bindName(element, place, keyword));
+        else if (!this.bindPattern(element.name, place, keyword, lines)) return null;
+        continue;
+      }
+      if ((element.dotDotDotToken && !listed) || (element.propertyName && !ts.isIdentifier(element.propertyName))) return null;
+      const key = listed ? index : (element.propertyName ?? element.name).text;
+      const type = this.checker.getTypeAtLocation(element.name);
+      let access = json ? `${source}.${listed ? 'at' : 'get'}(${listed ? key : `'${key}'`})` : listed ? `${source}[${key}]` : `${source}.${key}`;
+      if (element.dotDotDotToken) access = `${source}${json ? '.list()' : ''}.slice(${index})`;
+      if (!ts.isIdentifier(element.name)) {
+        if (element.initializer || !this.bindPattern(element.name, access, keyword, lines, json && this.isLoose(type))) return null;
+        continue;
+      }
+      const reader = json ? this.jsonReader(type) : null;
+      if (reader) access = this.readJson(access, reader);
+      if (element.initializer) {
+        access = this.withDefault(element, listed && !json ? source : null, access, type);
+        if (!access) return null;
+      }
+      lines.push(this.bindName(element, access, keyword));
+    }
+    return lines;
+  }
+
+  // What a bound name reads where its pattern gives it a default; `list` is the list an item past the end is read from.
+  withDefault(element, list, access, type) {
+    const fallback = this.emit(element.initializer);
+    const bare = this.checker.getNonNullableType(type);
+    if (bare.flags & ts.TypeFlags.NumberLike) {
+      this.usePixi('orElse');
+      if (list) this.usePixi('numberAt');
+      return `orElse(${list ? `numberAt(${list}, ${access.slice(list.length + 1, -1)})` : access}, ${fallback})`;
+    }
+    if (bare.flags & ts.TypeFlags.BooleanLike) return element.initializer.kind === ts.SyntaxKind.FalseKeyword && !list ? access : null;
+    if (list) this.usePixi('at');
+    return `${list ? `at(${list}, ${access.slice(list.length + 1, -1)})` : access} ?? ${fallback}`;
+  }
+
+  bindName(element, access, keyword) {
+    const name = element.name.text;
+    const symbol = this.checker.getSymbolAtLocation(element.name);
+    // Only a boxed name writes its type out, and so needs it imported.
+    const type = this.typeName(this.checker.getTypeAtLocation(element.name), element, !!symbol && this.boxed.has(symbol), name);
+    if (symbol && this.fields.has(symbol)) return `${this.memberName(name)} = ${access};`;
+    if (symbol && this.boxed.has(symbol)) {
+      return `const ${name} = new ${this.useBox()}<${type ?? 'f64'}>(${access});`;
+    }
+    return `${keyword} ${name}${type === 'f64' ? ': f64' : ''} = ${access};`;
+  }
+
+  // A loop that binds a pattern each turn loops over one name and reads the rest from it.
+  emitForOf(node) {
+    const decl = ts.isVariableDeclarationList(node.initializer) ? node.initializer.declarations[0] : null;
+    if (!decl || ts.isIdentifier(decl.name)) return this.emitChildren(node);
+    const pattern = decl.name;
+    const keyword = node.initializer.flags & ts.NodeFlags.Const ? 'const' : 'let';
+    let over = node.expression;
+    while (ts.isParenthesizedExpression(over)) over = over.expression;
+    const lines = [];
+    // A copy of a Map made to loop over while it changes: the pair loop reads its keys, which are a copy already.
+    const copied = ts.isArrayLiteralExpression(over) && over.elements.length === 1 && ts.isSpreadElement(over.elements[0]) ? over.elements[0].expression : null;
+    const ofCopy = copied && /^(Readonly)?Map$/.test(this.checker.getTypeAtLocation(copied).getSymbol()?.name ?? '') ? this.pairLoop(pattern, copied, keyword, lines) : null;
+    const head = ofCopy ?? this.pairLoop(pattern, over, keyword, lines) ?? this.itemLoop(pattern, over, keyword, lines);
+    if (!head) {
+      this.report(pattern, 'destructuring has no mechanical port; declare each name', true);
+      return this.emitChildren(node);
+    }
+    const body = this.emit(node.statement);
+    const indent = this.indentOf(node) + ' '.repeat(this.unit);
+    const bound = lines.map((line) => `\n${indent}${line}`).join('');
+    if (ts.isBlock(node.statement)) return `${head} {${bound}${body.slice(1)}`;
+    return `${head} {${bound}\n${indent}${body}\n${this.indentOf(node)}}`;
+  }
+
+  itemLoop(pattern, over, keyword, lines) {
+    const item = `${this.boundNames(pattern)[0] ?? 'each'}Item`;
+    const json = this.isJson(over);
+    return this.bindPattern(pattern, item, keyword, lines, json) ? `for (const ${item} of ${this.emit(over)}${json ? '.list()' : ''})` : null;
+  }
+
+  // `[key, value]` over a Map, a dictionary's entries or a list's, where the key is looped over and the value read by it.
+  pairLoop(pattern, over, keyword, lines) {
+    if (!ts.isArrayBindingPattern(pattern) || pattern.elements.length > 2 || pattern.elements.some((e) => !ts.isOmittedExpression(e) && e.dotDotDotToken)) return null;
+    const call = ts.isCallExpression(over) && ts.isPropertyAccessExpression(over.expression) && over.expression.name.text === 'entries' ? over : null;
+    const holder = !call ? over : over.arguments.length === 1 && over.expression.expression.getText(this.sf) === 'Object' ? over.arguments[0]
+      : over.arguments.length === 0 ? over.expression.expression : null;
+    if (!holder || !this.isPureAccess(holder)) return null;
+    const type = this.checker.getNonNullableType(this.checker.getTypeAtLocation(holder));
+    const [first, second] = pattern.elements.map((e) => (e && !ts.isOmittedExpression(e) ? e : null));
+    const source = this.emit(holder);
+    const bind = (element, access) => {
+      if (!element) return true;
+      if (ts.isIdentifier(element.name) && !element.initializer) return lines.push(this.bindName(element, access, keyword));
+      const inner = `${this.boundNames(element.name)[0] ?? 'each'}Item`;
+      lines.push(`const ${inner} = ${access};`);
+      return !element.initializer && !!this.bindPattern(element.name, inner, keyword, lines, this.isLoose(this.checker.getTypeAtLocation(element.name)));
+    };
+    const plain = (element) => element && ts.isIdentifier(element.name) && !element.initializer;
+    const kind = type.getSymbol()?.name;
+    if (call?.arguments.length === 0 && this.checker.isArrayType(type)) {
+      const counter = plain(first) ? `${first.name.text}Index` : 'index';
+      if (first && !plain(first)) return null;
+      if (first) lines.push(`${keyword} ${first.name.text}: f64 = ${counter};`);
+      return bind(second, `${source}[${counter}]`) ? `for (let ${counter} = 0; ${counter} < ${source}.length; ${counter}++)` : null;
+    }
+    const isMap = (kind === 'Map' || kind === 'ReadonlyMap') && (!call || call.arguments.length === 0);
+    const isJson = call?.arguments.length === 1 && this.isJson(holder);
+    const isDict = call?.arguments.length === 1 && !isJson && !!this.dictType(holder);
+    if (!isMap && !isJson && !isDict) return null;
+    if (!first && isMap) return bind(second, 'unused') && plain(second) ? (lines.pop(), `for (${keyword} ${second.name.text} of ${source}.values())`) : null;
+    const key = plain(first) ? first.name.text : 'key';
+    if (first && !plain(first) && !bind(first, key)) return null;
+    const read = isMap ? `${source}.get(${key})` : isJson ? `${source}.get(${key})` : `${source}[${key}]`;
+    return bind(second, read) ? `for (${keyword} ${key} of ${source}.keys())` : null;
   }
 
   emitDeclarationList(node) {
@@ -2624,7 +4127,6 @@ class Porter {
     const name = node.name.text;
     const init = node.initializer;
     if (symbol && this.boxed.has(symbol)) {
-      this.useRive('rive/box', 'Box');
       let type = node.type && node.type.kind !== ts.SyntaxKind.AnyKeyword ? this.emit(node.type) : this.inferVariableType(node);
       if (!type) {
         type = 'Container?';
@@ -2632,7 +4134,13 @@ class Porter {
         this.report(node, `could not infer the type of '${name}'; guessed Container`);
       }
       const value = init ? this.emit(init) : this.defaultValue(type);
-      return `${name} = new Box<${type}>(${value})`;
+      if (this.selfMade.has(symbol)) {
+        // The box is there first, for the function inside the value to hold.
+        const empty = this.defaultValue(type) === 'null' && !type.endsWith('?') ? `${type}?` : type;
+        this.following.push(`${name}.value = ${value};`);
+        return `${name} = new ${this.useBox()}<${empty}>(${this.defaultValue(empty)})`;
+      }
+      return `${name} = new ${this.useBox()}<${type}>(${value})`;
     }
     if (symbol && this.expando.has(symbol)) return `${name} = ${this.emit(init)}`;
     const untyped = !node.type || node.type.kind === ts.SyntaxKind.AnyKeyword;
@@ -2649,14 +4157,17 @@ class Porter {
       type = this.enumName(checked) ?? 'f64';
     } else if (!init || init.kind === ts.SyntaxKind.NullKeyword || ts.isArrayLiteralExpression(init)
       || (ts.isIdentifier(init) && init.text === 'undefined')) {
-      type = this.inferVariableType(node);
+      type = this.listUsageType(node) ?? this.inferVariableType(node);
       if (!type && init && ts.isArrayLiteralExpression(init)) type = this.inferArrayType(node);
       // An array with something in it takes its type from that.
       const filled = !!init && ts.isArrayLiteralExpression(init) && init.elements.length > 0;
       if (!type && !filled) this.report(node, `could not infer the type of '${name}'; annotate it`, true);
-    } else if (ts.isObjectLiteralExpression(init)) {
+    } else if (ts.isObjectLiteralExpression(this.constValue(init))) {
       type = this.inferredDict(symbol) ?? this.usageType(symbol) ?? this.typeName(this.checker.getTypeAtLocation(node.name), node, true, name);
       if (!type) this.report(node, `'${name}' holds an object literal; declare a class for it`, true);
+    } else if (ts.isConditionalExpression(init) && [init.whenTrue, init.whenFalse].some((arm) => ts.isObjectLiteralExpression(this.constValue(arm)))) {
+      // An object literal in one arm needs the name of what it makes.
+      type = this.typeName(checked, node, true, name);
     } else if (ts.isIdentifier(init) && this.startsNull(this.symbolOf(init), init) && this.provenThere(init, this.symbolOf(init))) {
       // Started from a value shown to be there, it holds what TypeScript gave it and not a value that may be missing.
       type = this.typeName(checked, node, true, name);
@@ -2666,15 +4177,57 @@ class Porter {
     return `${name}${annotation} =${this.full(init)}`;
   }
 
+  // What `value as const` or a bracketed value holds.
+  constValue(node) {
+    let value = node;
+    while (ts.isParenthesizedExpression(value) || (ts.isAsExpression(value) && value.type.getText(this.sf) === 'const')) value = value.expression;
+    return value;
+  }
+
   // The library type of the slot a variable is first passed to.
+  // A list of object literals with no type of its own is a list of the named shape it is first handed on as.
+  listUsageType(decl) {
+    const init = decl.initializer;
+    if (!init || !ts.isArrayLiteralExpression(init) || !init.elements.length || !init.elements.every(ts.isObjectLiteralExpression)) return null;
+    const symbol = this.checker.getSymbolAtLocation(decl.name);
+    let found = null;
+    const visit = (node) => {
+      if (found) return;
+      if (ts.isIdentifier(node) && !this.isDeclarationName(node) && this.symbolOf(node) === symbol && !ts.isShorthandPropertyAssignment(node.parent)) {
+        const wanted = this.checker.getContextualType(node);
+        const held = wanted && this.checker.isArrayType(wanted) ? this.checker.getTypeArguments(wanted)[0] : null;
+        const shape = held && this.facts.dataShapes.find((known) => known.type === held);
+        if (shape && (shape.exported || shape.file === this.sf)) {
+          this.useLocal(shape.name, shape.file);
+          found = `Array<${shape.name}>`;
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(this.enclosingFunction(decl) ?? this.sf);
+    return found;
+  }
+
+  // Whether a type is an object type the project names, in an alias or an interface.
+  isOwnNamedShape(type) {
+    const decl = (type.aliasSymbol ?? type.getSymbol())?.declarations?.[0];
+    return !!decl && this.isOwnFile(decl.getSourceFile()) && !decl.typeParameters
+      && (ts.isInterfaceDeclaration(decl) || (ts.isTypeAliasDeclaration(decl) && ts.isTypeLiteralNode(decl.type)));
+  }
+
   usageType(symbol) {
     let found = null;
     const visit = (node) => {
       if (found) return;
       if (ts.isIdentifier(node) && !this.isDeclarationName(node) && this.symbolOf(node) === symbol) {
         const contextual = this.checker.getContextualType(node);
-        const options = contextual?.isUnion() ? contextual.types : contextual ? [contextual] : [];
-        const name = options.map((t) => this.typeName(t, node, false)).find((n) => n && libExports().has(n));
+        const all = contextual?.isUnion() ? contextual.types : contextual ? [contextual] : [];
+        // Of the kinds a slot takes, the one with every field the object is written with.
+        const written = symbol.valueDeclaration?.initializer ? this.constValue(symbol.valueDeclaration.initializer) : null;
+        const fields = written && ts.isObjectLiteralExpression(written) ? written.properties.map((property) => property.name?.getText(this.sf)) : [];
+        const fitting = all.filter((t) => fields.every((field) => field && t.getProperty(field)));
+        const options = fields.length && fitting.length ? fitting : all;
+        const name = options.map((t) => this.typeName(t, node, false)).find((n) => n && n !== 'Json' && libExports().has(n));
         const shape = name ? null : options.map((t) => this.facts.dataShapes.find((known) => known.type === t)).find(Boolean);
         if (name) {
           this.usePixi(name);
@@ -2682,6 +4235,8 @@ class Porter {
         } else if (shape && (shape.exported || shape.file === this.sf)) {
           this.useLocal(shape.name, shape.file);
           found = shape.name;
+        } else if (options.length === 1 && this.isOwnNamedShape(options[0])) {
+          found = this.typeName(options[0], node);
         } else if (ts.isCallExpression(node.parent) && !this.usageSeen.has(symbol)) {
           // Passed on to a loosely typed parameter, it is what that parameter turns out to be.
           const param = this.checker.getResolvedSignature(node.parent)?.declaration?.parameters?.[node.parent.arguments.indexOf(node)];
@@ -2728,6 +4283,7 @@ class Porter {
   }
 
   defaultValue(type) {
+    if (type === 'Json') return 'Json.UNDEFINED';
     if (type === 'f64') return '0';
     if (type === 'bool') return 'false';
     if (type === 'string') return "''";
@@ -2775,9 +4331,15 @@ class Porter {
   truthy(node) {
     if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.TildeToken) return `${this.emit(node.operand)} != -1`;
     if (this.isBooleanish(node)) return this.emit(node);
+    // Values tested together are each tested.
+    let inner = node;
+    while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
+    if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
+      return `${this.truthy(inner.left)} && ${this.truthy(inner.right)}`;
+    }
     const type = this.checker.getTypeAtLocation(node);
     const bare = this.checker.getNonNullableType(type);
-    if (bare.flags & ts.TypeFlags.Any) return this.emit(node);
+    if (bare.flags & LOOSE) return this.emit(node);
     if (bare.flags & ts.TypeFlags.NumberLike) {
       if (type === bare) return `${this.parenthesized(node)} != 0`;
       this.usePixi('orElse');
@@ -2788,7 +4350,14 @@ class Porter {
       // Written so AnimaScript follows that a variable which passes is there.
       return ts.isIdentifier(node) ? `(${this.emit(node)} != null && ${this.emit(node)} != '')` : `(${this.emit(node)} ?? '') != ''`;
     }
-    return `${this.parenthesized(node)} != null`;
+    return this.isFunctionTest(node) ? this.emit(node) : `${this.parenthesized(node)} != null`;
+  }
+
+  // A field holding a function that may be missing, tested beside another value.
+  isFunctionTest(node) {
+    return ts.isPropertyAccessExpression(node) && !!node.parent && ts.isBinaryExpression(node.parent) && this.isCondition(node)
+      && !this.isMemberTest(node) && !(this.checker.getSymbolAtLocation(node.name)?.flags & ts.SymbolFlags.Method)
+      && this.checker.getNonNullableType(this.checker.getTypeAtLocation(node)).getCallSignatures().length > 0;
   }
 
   // A number that may be undefined, which is NaN here.
@@ -2802,6 +4371,35 @@ class Porter {
   }
 
   // A flag that may be undefined, which reads as false here.
+  inOptionalChain(node) {
+    for (let current = node; current; current = current.expression) {
+      if (current.questionDotToken) return true;
+      if (!ts.isPropertyAccessExpression(current) && !ts.isElementAccessExpression(current) && !ts.isCallExpression(current)
+        && !ts.isNonNullExpression(current)) return false;
+    }
+    return false;
+  }
+
+  // Whether a link of the chain a read ends hangs off something that may be missing.
+  chainMayMiss(node) {
+    for (let current = node; current; current = current.expression) {
+      if (current.questionDotToken) {
+        const holder = this.checker.getTypeAtLocation(current.expression);
+        // An item read by index may be missing whatever its type says.
+        if (holder !== this.checker.getNonNullableType(holder) || ts.isElementAccessExpression(current.expression)) return true;
+      }
+      if (!ts.isPropertyAccessExpression(current) && !ts.isElementAccessExpression(current) && !ts.isCallExpression(current)
+        && !ts.isNonNullExpression(current)) return false;
+    }
+    return false;
+  }
+
+  endsInOptionalChain(node) {
+    if (ts.isParenthesizedExpression(node)) return this.endsInOptionalChain(node.expression);
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) return this.endsInOptionalChain(node.right);
+    return this.inOptionalChain(node);
+  }
+
   isOptionalFlag(node) {
     const type = this.checker.getTypeAtLocation(node);
     const bare = this.checker.getNonNullableType(type);
@@ -2845,7 +4443,8 @@ class Porter {
   }
 
   isString(node) {
-    return !!(this.checker.getTypeAtLocation(node).flags & ts.TypeFlags.StringLike);
+    const type = this.checker.getTypeAtLocation(node);
+    return !!(type.flags & ts.TypeFlags.StringLike) || (type.isUnion() && type.types.every((part) => part.flags & ts.TypeFlags.StringLike));
   }
 
   // A number where text is wanted, printed as JavaScript prints it.
@@ -2890,18 +4489,39 @@ class Porter {
       && /Point/.test(this.checker.typeToString(this.checker.getTypeAtLocation(node.left)))) {
       return `${this.emit(node.left)}.copyFrom(${this.emit(node.right)})`;
     }
+    if (kind === ts.SyntaxKind.EqualsToken && this.isRuntimeColor(node.right)) {
+      this.usePixi('colorOf');
+      return `${this.emit(node.left)} = colorOf(${this.emit(node.right)})`;
+    }
     if (kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(node.left)
       && node.left.name.text === 'filters' && this.isOneFilter(node.right)) {
       return `${this.emit(node.left)} = [${this.emit(node.right)}]`;
     }
     if (kind === ts.SyntaxKind.BarBarToken && !this.isCondition(node) && this.yieldsValue(node)) {
+      // A number or nothing is the number, or the missing one where it is zero.
+      if (isAbsent(node.right) && this.isNumber(node.left) && this.usePixi('either')) return `either(${this.emit(node.left)}, NaN)`;
       const helper = this.isNumber(node.right) ? 'either' : 'eitherText';
       const missing = helper === 'eitherText' && this.checker.getTypeAtLocation(node.left).isUnion() ? " ?? ''" : '';
       return this.fallback(helper, `${this.emit(node.left)}${missing}`, node.right);
     }
+    // `a && object` is the object where `a` holds and nothing where it does not.
+    if (kind === ts.SyntaxKind.AmpersandAmpersandToken && !this.isCondition(node) && !ts.isExpressionStatement(node.parent)
+      && this.checker.getNonNullableType(this.checker.getTypeAtLocation(node.right)).flags & ts.TypeFlags.Object) {
+      let holder = node.parent;
+      while (ts.isParenthesizedExpression(holder)) holder = holder.parent;
+      if (!ts.isSpreadAssignment(holder) && !ts.isSpreadElement(holder)) return `(${this.truthy(node.left)} ? ${this.emit(node.right)} : null)`;
+    }
     if ((kind === ts.SyntaxKind.AmpersandAmpersandToken || kind === ts.SyntaxKind.BarBarToken)
       && this.isBooleanish(node.left) !== this.isBooleanish(node.right)) {
       return between(this.truthy(node.left), this.truthy(node.right));
+    }
+    // Two objects of different kinds tested together are each tested for being there, which AnimaScript needs said.
+    if ((kind === ts.SyntaxKind.AmpersandAmpersandToken || kind === ts.SyntaxKind.BarBarToken) && this.isCondition(node)
+      && !this.isBooleanish(node.left) && !this.isBooleanish(node.right)) {
+      const kinds = [node.left, node.right].map((side) => this.checker.getNonNullableType(this.checker.getTypeAtLocation(side)));
+      if (kinds.every((type) => type.flags & ts.TypeFlags.Object && !type.getCallSignatures().length) && kinds[0] !== kinds[1]) {
+        return between(this.truthy(node.left), this.truthy(node.right));
+      }
     }
     if (kind === ts.SyntaxKind.QuestionQuestionToken && ts.isElementAccessExpression(node.left) && this.dictType(node.left.expression)) {
       const dict = this.emit(node.left.expression);
@@ -2914,14 +4534,28 @@ class Porter {
       && this.checker.isArrayType(this.checker.getTypeAtLocation(node.left.expression))) {
       return this.fallback(this.isNumber(node.left) ? 'orElse' : 'eitherText', this.emit(node.left), node.right);
     }
+    // A length is a whole number, which NaN is not: a whole fallback stands in for a chained one as written.
+    if (kind === ts.SyntaxKind.QuestionQuestionToken && ts.isPropertyAccessExpression(node.left) && node.left.name.text === 'length'
+      && this.inOptionalChain(node.left) && ts.isNumericLiteral(node.right) && /^\d+$/.test(node.right.text)) {
+      return `(${this.emitNode(node.left)} ?? ${node.right.text})`;
+    }
     if (kind === ts.SyntaxKind.QuestionQuestionToken && !this.guardsIndex(node.left) && !ts.isElementAccessExpression(node.left)
       && !this.isOptionalNumber(node.left)
       && this.checker.getTypeAtLocation(node.left).flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike)) {
+      // A read past the end of a list is missing here, whatever TypeScript says of it.
+      if (this.isNumber(node.left) && this.endsInOptionalChain(node.left)) return this.fallback('orElse', this.emit(node.left), node.right);
+      // A flag read through a chain the code wrote keeps its fallback, which AnimaScript asks for.
+      if (this.checker.getTypeAtLocation(node.left).flags & ts.TypeFlags.BooleanLike && this.inOptionalChain(node.left)) {
+        return `(${this.emit(node.left)} ?? ${this.emit(node.right)})`;
+      }
       return this.emit(node.left);
     }
     if (kind === ts.SyntaxKind.QuestionQuestionToken && this.isOptionalFlag(node.left)) {
       if (node.right.kind !== ts.SyntaxKind.FalseKeyword) this.report(node, MISSING_FLAG, true);
-      return this.emit(node.left);
+      // A holder that may be missing leaves the flag missing with it.
+      if (!this.inOptionalChain(node.left)) return this.emit(node.left);
+      const either = `${this.emit(node.left)} ?? ${this.emit(node.right)}`;
+      return ts.isParenthesizedExpression(node.parent) ? either : `(${either})`;
     }
     if (kind === ts.SyntaxKind.EqualsToken && this.checker.getTypeAtLocation(node.left).flags & ts.TypeFlags.EnumLike
       && !(this.checker.getTypeAtLocation(node.right).flags & ts.TypeFlags.EnumLike) && this.isNumber(node.right)) {
@@ -2947,8 +4581,17 @@ class Porter {
       return between(this.emit(node.left), this.isIntExpression(node.right) ? this.emit(node.right) : `<i32>${this.parenthesized(node.right)}`);
     }
     if (kind === ts.SyntaxKind.QuestionQuestionToken && this.isOptionalNumber(node.left)) {
-      const chained = /\?\./.test(node.left.getText(this.sf)) ? ' ?? NaN' : '';
+      // A `?.[` read of a list of numbers already answers NaN for a missing list.
+      const guarded = ts.isElementAccessExpression(node.left) && !!node.left.questionDotToken && !/\?\./.test(node.left.expression.getText(this.sf));
+      const chained = !guarded && /\?\./.test(node.left.getText(this.sf)) ? ' ?? NaN' : '';
+      if (isAbsent(node.right)) return chained ? `(${this.emit(node.left)}${chained})` : this.emit(node.left);
       return this.fallback('orElse', `${this.emit(node.left)}${chained}`, node.right);
+    }
+    // A typed array holds its own kind of number, which a store into it must be told.
+    const stored = kind === ts.SyntaxKind.EqualsToken && ts.isElementAccessExpression(node.left)
+      ? TYPED_ARRAYS.get(this.checker.getTypeAtLocation(node.left.expression).getSymbol()?.name) : null;
+    if (stored && stored !== 'f64' && !this.isIntegerLiteral(node.right)) {
+      return between(this.emit(node.left), `<${stored}>${this.parenthesized(node.right)}`);
     }
     const equality = { [ts.SyntaxKind.EqualsEqualsEqualsToken]: '', [ts.SyntaxKind.EqualsEqualsToken]: '',
       [ts.SyntaxKind.ExclamationEqualsEqualsToken]: '!', [ts.SyntaxKind.ExclamationEqualsToken]: '!' }[kind];
@@ -2967,7 +4610,7 @@ class Porter {
       && (isAbsent(node.right) || node.right.kind === ts.SyntaxKind.FalseKeyword)) {
       this.report(node, MISSING_FLAG, true);
     }
-    if (kind === ts.SyntaxKind.InKeyword && this.dictType(node.right)) {
+    if (kind === ts.SyntaxKind.InKeyword && (this.dictType(node.right) || this.isJson(node.right))) {
       return `${this.emit(node.right)}.has(${this.emit(node.left)})`;
     }
     if (kind === ts.SyntaxKind.BarToken && this.isIntegerLiteral(node.right) && node.right.text === '0') {
@@ -3003,6 +4646,8 @@ class Porter {
     if (symbol && this.boxed.has(symbol)) return `${name}: ${name}.value`;
     if (symbol && this.fields.has(symbol)) return `${name}: ${this.memberName(name)}`;
     const wrap = this.uiWrap(node.name);
+    // A colour put together at run time is parsed there.
+    if (!wrap && this.isString(node.name) && this.isColorContext(node.name) && this.usePixi('colorOf')) return `${name}: colorOf(${name})`;
     return wrap ? `${name}: ${wrap(name)}` : name;
   }
 
@@ -3128,7 +4773,8 @@ class Porter {
       const signature = this.checker.getTypeAtLocation(node).getCallSignatures()[0];
       if (signature && !signature.parameters.some((p) => p.valueDeclaration?.dotDotDotToken)) {
         const names = signature.parameters.map((p) => p.name);
-        return `(${names.map((name) => `${name}: f64`).join(', ')}): f64 => Math.${node.name.text}(${names.join(', ')})`;
+        const fn = `(${names.map((name) => `${name}: f64`).join(', ')}): f64 => Math.${node.name.text}(${names.join(', ')})`;
+        return ts.isBinaryExpression(node.parent) ? `(${fn})` : fn;
       }
     }
     if (reads && node.expression.kind === ts.SyntaxKind.ThisKeyword && (this.isOwnMethod(node) || this.takesFewer(node))) {
@@ -3138,7 +4784,7 @@ class Porter {
     const object = this.emit(node.expression);
     if (this.isAssetMap(node.expression) && !called) return `${object}.get('${node.name.text}')`;
     const assert = !node.questionDotToken && this.needsAssert(node.expression) ? '!' : '';
-    const name = node.name.text;
+    const name = ts.isPrivateIdentifier(node.name) ? this.privateName(node.name) : node.name.text;
     if (!called && this.dictType(node.expression)) return `${object}['${name}']`;
     if (name === 'toString' && this.isNumber(node.expression) && ts.isCallExpression(node.parent)
       && node.parent.expression === node && node.parent.arguments.length === 0) {
@@ -3171,7 +4817,68 @@ class Porter {
       && !ts.isIfStatement(node.parent) && !ts.isWhileStatement(node.parent) && !ts.isDoStatement(node.parent);
   }
 
+  // Whether any of the project's files names a declaration other than where it is declared.
+  isUsed(name) {
+    const symbol = this.checker.getSymbolAtLocation(name);
+    if (!this.facts.used.has(symbol)) {
+      let used = false;
+      const visit = (node) => {
+        if (used) return;
+        if (ts.isIdentifier(node) && node !== name && node.text === name.text
+          && aliased(this.checker, this.checker.getSymbolAtLocation(node)) === symbol) used = true;
+        ts.forEachChild(node, visit);
+      };
+      // A file left out of the port still counts: what is written in its place uses what it used.
+      for (const file of this.program.getSourceFiles()) if (this.isOwnFile(file)) visit(file);
+      this.facts.used.set(symbol, used);
+    }
+    return this.facts.used.get(symbol);
+  }
+
+  // `typeof value` where the value's type says the answer, with a missing one told apart where it can be.
+  kindOfTyped(node) {
+    const type = this.checker.getTypeAtLocation(node);
+    if (type.flags & LOOSE || this.isJsonAtHeart(node)) return null;
+    const bare = this.checker.getNonNullableType(type);
+    const parts = bare.isUnion() || bare.isIntersection() ? bare.types : [bare];
+    // A test of a class is a test of the platform: one the library has is there, and any other stays as written.
+    if (parts.some((t) => t.getConstructSignatures().length)) return ts.isIdentifier(node) && libExports().has(node.text) ? "'function'" : null;
+    const kinds = new Set(parts.map((t) => (t.flags & ts.TypeFlags.StringLike ? 'string' : t.flags & ts.TypeFlags.NumberLike ? 'number'
+      : t.flags & ts.TypeFlags.BooleanLike ? 'boolean' : t.getCallSignatures().length ? 'function' : t.flags & ts.TypeFlags.Object ? 'object' : null)));
+    const [kind] = kinds;
+    if (kinds.size !== 1 || !kind) return null;
+    const missing = type.isUnion() && type.types.some((t) => t.flags & ts.TypeFlags.Undefined);
+    if (!missing || kind === 'boolean' || !this.isPureAccess(node)) return `'${kind}'`;
+    return `(${kind === 'number' ? `isNaN(${this.emit(node)})` : `${this.emit(node)} == null`} ? 'undefined' : '${kind}')`;
+  }
+
+  // A field that the project's module augmentation adds to a library class.
+  isAugmentedField(access) {
+    const decl = this.checker.getSymbolAtLocation(access.name)?.declarations?.[0];
+    const file = decl?.getSourceFile();
+    if (!file?.isDeclarationFile || this.program.isSourceFileFromExternalLibrary(file) || this.program.isSourceFileDefaultLibrary(file)
+      || file.fileName.startsWith(TOOLS_DIR)) return false;
+    for (let at = decl.parent; at; at = at.parent) if (ts.isModuleDeclaration(at) && ts.isStringLiteral(at.name)) return true;
+    return false;
+  }
+
+  readsAugmented(symbol) {
+    if (!this.facts.augmentedReads.has(symbol)) {
+      let read = false;
+      const visit = (node) => {
+        if (read) return;
+        if (ts.isPropertyAccessExpression(node) && node.name.text === symbol.name && !this.isWriteTarget(node)
+          && this.checker.getSymbolAtLocation(node.name) === symbol) read = true;
+        ts.forEachChild(node, visit);
+      };
+      for (const file of this.program.getSourceFiles()) if (this.isOwnFile(file)) visit(file);
+      this.facts.augmentedReads.set(symbol, read);
+    }
+    return this.facts.augmentedReads.get(symbol);
+  }
+
   isWriteTarget(node) {
+    if (ts.isArrayLiteralExpression(node.parent)) return this.isWriteTarget(node.parent);
     const parent = node.parent;
     return ts.isBinaryExpression(parent) && parent.left === node
       && parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
@@ -3185,8 +4892,20 @@ class Porter {
     // A spritesheet's frames and a multi asset load are Maps by name here.
     const named = ts.isPropertyAccessExpression(node.expression)
       && ['textures', 'animations', 'frames'].includes(node.expression.name.text);
-    if (this.isString(argument) && (named || this.isAssetMap(node.expression))) return `${object}.get(${index})`;
+    const ownDict = !!this.dictType(node.expression);
+    if (this.isString(argument) && ((named && !ownDict) || this.isAssetMap(node.expression))) return `${object}.get(${index})`;
     const objectType = this.checker.getTypeAtLocation(node.expression);
+    const bareType = this.checker.getNonNullableType(objectType);
+    // `?.[` on a list or a dictionary that may be missing reads nothing from a missing one.
+    if (node.questionDotToken && bareType !== objectType && this.isPureAccess(node.expression) && !this.isWriteTarget(node)) {
+      if (this.checker.isArrayType(bareType) || this.checker.isTupleType(bareType)) {
+        const helper = this.typeName(this.checker.getTypeArguments(bareType)[0], node, false) === 'f64' ? 'numberAt' : 'at';
+        this.usePixi(helper);
+        return `${helper}(${object}, ${index})`;
+      }
+      if (ownDict) return `(${object} != null ? ${object}![${index}] : null)`;
+    }
+    if (ts.isNumericLiteral(argument) && this.isMixedTuple(objectType)) return `${object}.${TUPLE_FIELDS[Number(argument.text)]}`;
     // A number the code goes on to compare with undefined is NaN when its key was never set, as a missing number is everywhere.
     if (this.dictType(node.expression, false) === 'Dict<f64>' && !this.isWriteTarget(node) && this.isNullTested(node, false) && this.usePixi('dictNumber')) {
       return `dictNumber(${object}, ${index})`;
@@ -3197,15 +4916,24 @@ class Porter {
     // A member reached by its name in brackets, usually to step past `private`.
     if (ts.isStringLiteral(argument) && /^[A-Za-z_$][\w$]*$/.test(argument.text) && !this.dictType(node.expression)
       && !this.checker.isArrayType(objectType) && objectType.getProperty(argument.text)) return `${object}.${argument.text}`;
+    // A typed array is indexed by a whole number and holds no gaps to guard.
+    if (TYPED_ARRAYS.has(objectType.getSymbol()?.name)) {
+      return `${object}[${this.isNumber(argument) && !this.isIntExpression(argument) ? `<i32>${this.parenthesized(argument)}` : index}]`;
+    }
     const arrayLike = this.checker.isArrayType(objectType) || objectType.getSymbol()?.name === 'ArrayLike'
       || (!!(objectType.flags & ts.TypeFlags.Any) && !!this.expressionType(node.expression)?.startsWith('Array<'))
-      || (objectType.isUnion() && objectType.types.some((member) => this.checker.isArrayType(member)));
-    // JavaScript reads past the end of a list as undefined, which `?.` then guards.
+      || (objectType.isUnion() && objectType.types.some((member) => this.checker.isArrayType(member)))
+      || REGEX_TYPES.has(this.checker.getNonNullableType(objectType).getSymbol()?.name);
+    // JavaScript reads past the end of a list as undefined, which `?.` then guards, as it does a list that is missing.
     if (arrayLike && node.parent.questionDotToken && node.parent.expression === node) {
       this.usePixi('at');
       return `at(${object}, ${index})`;
     }
     const tolerant = arrayLike && this.isNumber(argument) ? this.tolerantRead(node, objectType) : null;
+    if (!tolerant && arrayLike && node.questionDotToken) {
+      this.usePixi('at');
+      return `at(${object}, ${index})`;
+    }
     if (tolerant) {
       this.usePixi(tolerant);
       return `${tolerant}(${object}, ${index})`;
@@ -3223,13 +4951,17 @@ class Porter {
         && [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(parent.operator));
     if (written || !this.checker.isArrayType(listType) || this.indexInRange(node)) return null;
     const element = this.checker.getTypeArguments(listType)[0];
-    if (element && element.flags & ts.TypeFlags.Any && this.isJson(node)) return 'jsonAt';
-    if (!element || element.flags & (ts.TypeFlags.Any | ts.TypeFlags.EnumLike)) return null;
+    if (element && element.flags & LOOSE && this.isJson(node)) return 'jsonAt';
+    // A list of a type the caller picks is read as written: what a missing item is depends on the type.
+    if (!element || element.flags & (LOOSE | ts.TypeFlags.EnumLike | ts.TypeFlags.TypeParameter)) return null;
     if (element !== this.checker.getNonNullableType(element)) return this.typeName(element, node, false) === 'f64' ? 'numberAt' : 'at';
     const name = this.typeName(element, node, false);
     if (name === 'f64') return 'numberAt';
     if (name === 'string') return 'textAt';
-    return name && name !== 'bool' && this.isNullTested(node) ? 'at' : null;
+    // Cast to a type that may be missing, the code says the read may find nothing.
+    const cast = ts.isAsExpression(parent) ? this.checker.getTypeFromTypeNode(parent.type) : null;
+    const mayMiss = !!cast && cast !== this.checker.getNonNullableType(cast);
+    return name && name !== 'bool' && (mayMiss || this.isNullTested(node)) ? 'at' : null;
   }
 
   // `pop` and `shift` answer undefined for an empty list in JavaScript and trap here. Where the code
@@ -3247,7 +4979,7 @@ class Porter {
     const listType = this.checker.getTypeAtLocation(callee.expression);
     if (!this.checker.isArrayType(listType) || ts.isExpressionStatement(node.parent)) return null;
     const element = this.checker.getTypeArguments(listType)[0];
-    if (!element || element.flags & (ts.TypeFlags.Any | ts.TypeFlags.EnumLike)) return null;
+    if (!element || element.flags & (LOOSE | ts.TypeFlags.EnumLike)) return null;
     const name = this.typeName(element, node, false);
     if (name === 'f64') return `${callee.name.text}Number`;
     return name && name !== 'bool' && name !== 'string' && this.isNullTested(node) ? `${callee.name.text}From` : null;
@@ -3564,6 +5296,22 @@ class Porter {
       this.following.length = 0;
     }
     if (this.isGsapCall(node)) return this.emitGsapCall(node);
+    // Whether a dictionary has a key of its own is whether it has the key.
+    if (HAS_OWN.test(callee.getText(this.sf)) && node.arguments.length === 2
+      && (this.dictType(node.arguments[0]) || this.isJson(node.arguments[0]))) {
+      return `${this.emit(node.arguments[0])}.has(${this.emit(node.arguments[1])})`;
+    }
+    // Nothing here writes to what the code froze, so a frozen value is the value.
+    if (this.isFreeze(node)) return this.emit(node.arguments[0]);
+    // Math.min and Math.max take two numbers here.
+    if (/^Math\.(min|max)$/.test(callee.getText(this.sf)) && node.arguments.length > 2 && !node.arguments.some((a) => ts.isSpreadElement(a))) {
+      return node.arguments.map((a) => this.emit(a)).reduce((sofar, next) => `${callee.getText(this.sf)}(${sofar}, ${next})`);
+    }
+    // A script has no wall clock, so the time is the milliseconds the frame clock has counted.
+    if (callee.getText(this.sf) === 'Date.now' && !node.arguments.length && this.usePixi('performance')) return 'performance.now()';
+    // A timer of the window is the library's function of that name.
+    if (ts.isPropertyAccessExpression(callee) && callee.expression.getText(this.sf) === 'window' && WINDOW_TIMERS.has(callee.name.text)
+      && this.usePixi(callee.name.text)) return `${callee.name.text}(${node.arguments.map((a) => this.emit(a)).join(', ')})`;
     // Array<T>(n) makes a list with or without `new`.
     if (ts.isIdentifier(callee) && callee.text === 'Array' && node.typeArguments?.length === 1) {
       return `new ${this.emitChildren(node)}`;
@@ -3575,12 +5323,26 @@ class Porter {
       const parts = node.arguments.map((a) => (ts.isStringLiteralLike(a) ? a.text.replace(/[`\\$]/g, '\\$&') : `\${${this.asText(a)}}`));
       return `console.${callee.name.text}(\`${parts.join(' ')}\`)`;
     }
+    // Array.from({ length }, (_, index) => item) makes each item from its index.
+    if (callee.getText(this.sf) === 'Array.from' && node.arguments.length === 2) {
+      const [sized, make] = node.arguments;
+      const length = ts.isObjectLiteralExpression(sized) && sized.properties.length === 1 && ts.isPropertyAssignment(sized.properties[0])
+        && sized.properties[0].name.getText(this.sf) === 'length' ? sized.properties[0].initializer : null;
+      const made = this.checker.getTypeAtLocation(node);
+      const item = length && this.checker.isArrayType(made) ? this.typeName(this.checker.getTypeArguments(made)[0], node) : null;
+      const unused = (parameter) => !parameter || parameter.name.getText(this.sf).startsWith('_');
+      if (item && ts.isArrowFunction(make) && make.parameters.length <= 2 && unused(make.parameters[0]) && this.usePixi('listFrom')) {
+        const index = make.parameters[1]?.name.getText(this.sf) ?? '_index';
+        return `listFrom<${item}>(${this.emit(length)}, (${index}: f64): ${item} => ${this.emit(make.body)})`;
+      }
+    }
     if (callee.getText(this.sf) === 'Array.from' && node.arguments.length === 1) {
       const source = node.arguments[0];
       const kind = this.checker.getTypeAtLocation(source).getSymbol()?.name;
       if (kind === 'Map' || kind === 'Set') return `${this.emit(source)}.values()`;
       if (kind === 'MapIterator' || kind === 'SetIterator' || kind === 'IterableIterator') return this.emit(source);
       if (this.checker.isArrayType(this.checker.getTypeAtLocation(source))) return `${this.parenthesized(source)}.slice()`;
+      if (this.isString(source)) return `${this.parenthesized(source)}.split('')`;
     }
     if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'bind' && node.arguments.length >= 1
       && this.isOwnMethod(callee.expression) && node.arguments[0].getText(this.sf) === callee.expression.expression.getText(this.sf)) {
@@ -3590,12 +5352,34 @@ class Porter {
     if (ts.isPropertyAccessExpression(callee)) {
       const method = callee.name.text;
       const declared = node.questionDotToken ? this.checker.getSymbolAtLocation(callee.name)?.declarations?.[0] : null;
-      if (declared && ts.isInterfaceDeclaration(declared.parent) && this.isBaseInterface(this.checker.getSymbolAtLocation(declared.parent.name))) {
+      // A method an interface says may be missing is one every implementer has here.
+      const always = declared && ts.isInterfaceDeclaration(declared.parent)
+        && (this.isBaseInterface(this.checker.getSymbolAtLocation(declared.parent.name))
+          // Not one an object is written for: that is a class here, whose method is a field that may be missing.
+          || (ts.isMethodSignature(declared) && this.isOwnFile(declared.getSourceFile()) && !this.facts.literalMade.has(this.checker.getSymbolAtLocation(declared.parent.name))));
+      if (always) {
         return `${this.emit(callee)}(${node.arguments.map((a) => this.emit(a)).join(', ')})`;
       }
+      // The entries of a Map, a dictionary or a Json are a list of pairs of a key and its value.
+      if (method === 'entries') {
+        const [of] = node.arguments;
+        const fromObject = callee.expression.getText(this.sf) === 'Object' && node.arguments.length === 1;
+        const lister = fromObject ? (this.dictType(of) ? 'dictEntries' : this.isJson(of) ? 'jsonEntries' : null)
+          : !node.arguments.length && /^(Readonly|Weak)?Map$/.test(this.checker.getNonNullableType(this.checker.getTypeAtLocation(callee.expression)).getSymbol()?.name ?? '') ? 'mapEntries' : null;
+        if (lister && this.usePixi(lister)) return `${lister}(${this.emit(fromObject ? of : callee.expression)})`;
+      }
       if ((method === 'keys' || method === 'values') && callee.expression.getText(this.sf) === 'Object'
-        && node.arguments.length === 1 && this.dictType(node.arguments[0])) {
+        && node.arguments.length === 1 && (this.dictType(node.arguments[0]) || this.isJson(node.arguments[0]))) {
         return `${this.emit(node.arguments[0])}.${method}()`;
+      }
+      // The keys of an object of a class are the names of its fields, known as the port is made.
+      if (method === 'keys' && callee.expression.getText(this.sf) === 'Object' && node.arguments.length === 1) {
+        const held = this.checker.getNonNullableType(this.checker.getTypeAtLocation(node.arguments[0]));
+        const fields = held.flags & ts.TypeFlags.Object && !this.checker.isArrayType(held) && !held.getStringIndexType()
+          ? held.getProperties().filter((field) => !(field.flags & ts.SymbolFlags.Method)) : [];
+        if (fields.length && held.getSymbol()?.declarations?.every((d) => this.isOwnFile(d.getSourceFile()))) {
+          return `[${fields.map((field) => `'${field.name}'`).join(', ')}]`;
+        }
       }
       if (method === 'toString' && this.isNumber(callee.expression) && node.arguments.length === 0) {
         this.usePixi('str');
@@ -3609,16 +5393,64 @@ class Porter {
           return `splitAny(${this.emit(callee.expression)}, [${parts.map((part) => `'${part}'`).join(', ')}])`;
         }
       }
+      const regexMethod = node.arguments.length > 0 && this.isRegExp(node.arguments[0]) && this.isString(callee.expression) ? REGEX_METHODS.get(method) : null;
+      if (regexMethod) {
+        const takesMatch = node.arguments[1] && this.checker.getTypeAtLocation(node.arguments[1]).getCallSignatures().length > 0;
+        if (takesMatch && node.arguments[1].parameters?.length > 1) {
+          this.report(node.arguments[1], 'only the matched text is handed to a replace function here; read the groups another way', true);
+        }
+        const rest = node.arguments.slice(1).map((argument) => `, ${this.emit(argument)}`).join('');
+        return `${this.emit(node.arguments[0])}.${regexMethod}${takesMatch ? 'With' : ''}(${this.emit(callee.expression)}${rest})`;
+      }
+      // A comparator answers with a whole number here, so one handed over by name is called and its answer rounded.
+      if (method === 'sort' && node.arguments.length === 1 && !ts.isArrowFunction(node.arguments[0]) && !ts.isFunctionExpression(node.arguments[0])
+        && this.checker.isArrayType(this.checker.getTypeAtLocation(callee.expression))) {
+        return `${this.emit(callee.expression)}.sort((a, b) => <i32>Math.sign(${this.emit(node.arguments[0])}(a, b)))`;
+      }
+      // filter(Boolean) keeps what is not empty.
+      if (method === 'filter' && node.arguments.length === 1 && node.arguments[0].getText(this.sf) === 'Boolean'
+        && /^Array<string\??>$/.test(this.typeName(this.checker.getTypeAtLocation(callee.expression), node) ?? '')) {
+        return `${this.emit(callee.expression)}.filter((item) => item != null && item != '')`;
+      }
+      if (callee.getText(this.sf) === 'JSON.stringify' && node.arguments.length === 1) return `${this.toJson(node.arguments[0])}.stringify()`;
+      if (callee.getText(this.sf) === 'Promise.resolve' && !node.arguments.length && this.usePixi('settledPromise')) return 'settledPromise()';
+      // An object written straight into a settled promise is of the class the promise holds.
+      if (callee.getText(this.sf) === 'Promise.resolve' && node.arguments.length === 1 && !node.typeArguments && ts.isObjectLiteralExpression(node.arguments[0])) {
+        const held = this.typeName(this.checker.getAwaitedType(this.checker.getTypeAtLocation(node)), node);
+        if (held) return `Promise.resolve<${held}>(${this.emit(node.arguments[0])})`;
+      }
+      // A destroy override is the library's onDestroy, and so is the one it calls on its base.
+      if (method === 'destroy' && callee.expression.kind === ts.SyntaxKind.SuperKeyword && this.baseClassOf(node)) {
+        const [options] = node.arguments;
+        const isFlag = options && this.checker.getTypeAtLocation(options).flags & ts.TypeFlags.BooleanLike;
+        return `super.onDestroy(${!options ? 'null' : isFlag ? `{ children: ${this.emit(options)} }` : this.emit(options)})`;
+      }
       // A list's find answers undefined when nothing passes, which the library's find answers as null.
       const test = node.arguments[0];
       if (method === 'find' && node.arguments.length === 1 && this.checker.isArrayType(this.checker.getTypeAtLocation(callee.expression))
         && ts.isArrowFunction(test) && test.parameters.length === 1 && ts.isIdentifier(test.parameters[0].name) && this.usePixi('find')) {
         return `find(${this.emit(callee.expression)}, (${test.parameters[0].name.text}) => ${this.emit(test.body)})`;
       }
+      if (method === 'find' && node.arguments.length === 1 && this.checker.isArrayType(this.checker.getTypeAtLocation(callee.expression))
+        && this.usePixi('findWhere')) {
+        return `findWhere(${this.emit(callee.expression)}, ${this.emit(test)})`;
+      }
+      // The stage draws itself each frame, so a call to draw it names what to draw and nothing else.
+      if (method === 'render' && node.arguments.length === 1 && ts.isPropertyAccessExpression(callee.expression)
+        && callee.expression.name.text === 'renderer' && this.checker.getTypeAtLocation(node.arguments[0]).getProperty('addChild')) {
+        return `${this.emit(callee.expression)}.render({ container: ${this.emit(node.arguments[0])} })`;
+      }
+      if (method === 'flatMap' && node.arguments.length === 1 && this.checker.isArrayType(this.checker.getTypeAtLocation(callee.expression))
+        && this.checker.isArrayType(this.checker.getTypeAtLocation(node))) {
+        const element = (list) => this.typeName(this.checker.getTypeArguments(this.checker.getTypeAtLocation(list))[0], node);
+        if (element(callee.expression) && element(node) && this.usePixi('flatMap')) {
+          return `flatMap<${element(callee.expression)}, ${element(node)}>(${this.emit(callee.expression)}, ${this.emit(test)})`;
+        }
+      }
       // A Map answers undefined for a key it lacks in JavaScript and traps here, so only `get(key)!` reads it bare.
       if (method === 'get' && node.arguments.length === 1 && !ts.isNonNullExpression(node.parent) && !ts.isExpressionStatement(node.parent)) {
         const map = this.checker.getTypeAtLocation(callee.expression);
-        const value = map.symbol?.name === 'Map' && map.symbol.declarations?.[0]?.getSourceFile().isDeclarationFile
+        const value = ['Map', 'WeakMap', 'ReadonlyMap'].includes(map.symbol?.name) && map.symbol.declarations?.[0]?.getSourceFile().isDeclarationFile
           ? this.checker.getTypeArguments(map)[1] : null;
         const helper = !value || value.flags & (ts.TypeFlags.Any | ts.TypeFlags.BooleanLike) ? null
           : value.flags & ts.TypeFlags.NumberLike ? 'mapNumber' : 'mapGet';
@@ -3631,7 +5463,7 @@ class Porter {
         this.usePixi('toLocaleString');
         return `toLocaleString(${this.emit(callee.expression)})`;
       }
-      const ticked = ['add', 'addOnce', 'remove'].includes(method) && node.arguments.length > 1
+      const ticked = ['add', 'addOnce', 'remove'].includes(method) && node.arguments.length > 0
         && this.checker.getTypeAtLocation(callee.expression).getSymbol()?.name === 'Ticker' && this.emitTickerMethod(node);
       if (ticked) return ticked;
       if (method === 'imul' && callee.expression.getText(this.sf) === 'Math' && node.arguments.length === 2) {
@@ -3646,9 +5478,21 @@ class Porter {
       if (LISTEN_METHODS.has(method) && (node.arguments.length === 3 || this.isSelfHandler(node.arguments[1]))) {
         return this.emitListenerWithContext(node);
       }
-      if (method === 'then' && node.arguments.length === 1
-        && this.checker.getTypeAtLocation(callee.expression).getSymbol()?.name === 'Promise') {
-        if (!ts.isExpressionStatement(node.parent)) this.report(node, "the value of 'then' is not carried over; await the promise instead", true);
+      // Pixi takes a flag or the options of the cache in one argument; the library takes the options after the flag.
+      if (method === 'cacheAsTexture' && node.arguments.length === 1
+        && !(this.checker.getTypeAtLocation(node.arguments[0]).flags & ts.TypeFlags.BooleanLike)) {
+        return `${this.emit(callee.expression)}.cacheAsTexture(true, ${this.emit(node.arguments[0])})`;
+      }
+      const isPromise = this.checker.getTypeAtLocation(callee.expression).getSymbol()?.name === 'Promise';
+      // Nothing is caught here, so a promise's catch is dropped and a failure it was written for traps.
+      if (method === 'catch' && isPromise && this.isStatement(node)) {
+        this.report(node, 'the catch of a promise is dropped; a failure it was written for traps');
+        return this.emit(callee.expression);
+      }
+      if (method === 'then' && node.arguments.length === 1 && isPromise) {
+        const caught = ts.isPropertyAccessExpression(node.parent) && node.parent.name.text === 'catch'
+          && ts.isCallExpression(node.parent.parent) && this.isStatement(node.parent.parent);
+        if (!this.isStatement(node) && !caught) this.report(node, "the value of 'then' is not carried over; await the promise instead", true);
         this.usePixi('then');
         return `then(${this.emit(callee.expression)}, ${this.emit(node.arguments[0])})`;
       }
@@ -3705,7 +5549,12 @@ class Porter {
     const fixed = this.restParameter(node);
     if (fixed < 0) return null;
     const rest = node.arguments.slice(fixed);
-    const list = rest.length === 1 && ts.isSpreadElement(rest[0]) ? this.emit(rest[0].expression) : `[${rest.map((a) => this.emit(a)).join(', ')}]`;
+    // What goes to a rest of `unknown` goes as a Json.
+    const decl = this.checker.getResolvedSignature(node).declaration.parameters.at(-1);
+    const element = decl.type && this.checker.isArrayType(this.checker.getTypeFromTypeNode(decl.type))
+      ? this.checker.getTypeArguments(this.checker.getTypeFromTypeNode(decl.type))[0] : null;
+    const item = (a) => (element && this.isLoose(element) && !(element.flags & ts.TypeFlags.Any) ? this.toJson(a) : this.emit(a));
+    const list = rest.length === 1 && ts.isSpreadElement(rest[0]) ? this.emit(rest[0].expression) : `[${rest.map(item).join(', ')}]`;
     const args = [...node.arguments.slice(0, fixed).map((a) => this.emit(a)), list];
     return `${this.emit(node.expression)}(${args.join(', ')})`;
   }
@@ -3723,7 +5572,10 @@ class Porter {
     const passed = wanted.slice(0, own.length).map((p) => p.name);
     const names = wanted.map((p, index) => (index < own.length ? p.name : `_${p.name}`));
     // A bare method would come back here if emitted whole.
-    const callee = at === access ? `${this.emit(access.expression)}.${access.name.text}` : this.emit(access);
+    const field = this.checker.getSymbolAtLocation(access.name);
+    const held = field && !(field.flags & ts.SymbolFlags.Method) ? this.checker.getTypeOfSymbol(field) : this.checker.getNonNullableType(this.checker.getTypeAtLocation(access));
+    const name = ts.isPrivateIdentifier(access.name) ? this.privateName(access.name) : access.name.text;
+    const callee = at === access ? `${this.emit(access.expression)}.${name}${held !== this.checker.getNonNullableType(held) ? '!' : ''}` : this.emit(access);
     const call = `${callee}(${[...bound.map((a) => this.emit(a)), ...passed].join(', ')})`;
     // The slot types its extra parameters itself, a list's index as an integer.
     if (wanted.length > own.length) return `(${names.join(', ')}) => ${call}`;
@@ -3739,11 +5591,15 @@ class Porter {
     const ticker = this.emit(node.expression.expression);
     const method = node.expression.name.text;
     if (node.arguments.length > 2) this.report(node, 'a ticker priority is not carried; callbacks run in the order they were added');
-    if (isAbsent(context)) {
-      return `${ticker}.${method}(${this.emit(fn)})`;
+    // A function a field holds that takes no ticker is found again by the field's holder and name.
+    const none = !context || isAbsent(context);
+    const held = none && ts.isPropertyAccessExpression(fn) && this.isPureAccess(fn.expression) && !this.isOwnMethod(fn)
+      && this.checker.getNonNullableType(this.checker.getTypeAtLocation(fn)).getCallSignatures()[0]?.parameters.length === 0;
+    if (none && !held) {
+      return context ? `${ticker}.${method}(${this.emit(fn)})` : null;
     }
-    if (!ts.isPropertyAccessExpression(fn) || !this.isPureAccess(context)) return null;
-    const key = `${this.emit(context)}, '${fn.name.text}'`;
+    if (!ts.isPropertyAccessExpression(fn) || !(held || this.isPureAccess(context))) return null;
+    const key = `${this.emit(held ? fn.expression : context)}, '${fn.name.text.replace(/^#/, '')}'`;
     if (method === 'remove') return `${ticker}.removeMethod(${key})`;
     const value = this.emitMethodValue(fn, [], fn);
     return value && `${ticker}.addMethod(${key}, ${value}${method === 'addOnce' ? ', true' : ''})`;
@@ -3885,6 +5741,12 @@ class Porter {
     const target = this.expandoTarget(node);
     const signal = className === 'Signal' && this.emitSignal(node, this.checker.getTypeAtLocation(node));
     if (signal) return `new ${signal}()`;
+    // A promise made around a function that settles it; `return new Promise(...)` is unfolded before this.
+    if (className === 'Promise' && args.length === 1) {
+      const value = this.typeName(this.checker.getTypeAtLocation(node), node)?.match(/^Promise<(.+)>$/)?.[1];
+      const maker = value === 'void' ? 'voidPromise' : value ? `promiseOf<${value}>` : null;
+      if (maker && this.usePixi(maker.split('<')[0])) return `${maker}(${this.emit(args[0])})`;
+    }
     if (own && args.length === 0) return `${this.emit(node.expression)}.create()`;
     if (className === 'Array' && node.typeArguments?.length === 1 && args.length <= 1 && args.every((a) => this.isNumber(a))) {
       // A list made for a slot whose items may be missing holds items that may be missing.
@@ -3895,12 +5757,38 @@ class Porter {
       const size = !args.length ? '' : this.isIntExpression(args[0]) ? this.emit(args[0]) : `<i32>${this.parenthesized(args[0])}`;
       return `new ${type}(${size})`;
     }
+    if (TYPED_ARRAYS.has(className) && args.length === 1 && this.isNumber(args[0]) && !this.isIntExpression(args[0])) {
+      return `new ${className}(<i32>${this.parenthesized(args[0])})`;
+    }
     if (className === 'Map' && args.length === 1 && this.checker.getTypeAtLocation(args[0]).symbol?.name === 'Map') {
       this.usePixi('mapOf');
       return `mapOf(${this.emit(args[0])})`;
     }
+    const kept = HELD_WEAKLY.get(className) ?? className;
+    if ((kept === 'Map' || kept === 'Set') && (args.length === 1 || kept !== className)) {
+      const type = this.typeName(this.checker.getTypeAtLocation(node), node);
+      const source = args[0] ? this.checker.getTypeAtLocation(args[0]) : null;
+      const pairs = kept === 'Map' && args[0] && ts.isArrayLiteralExpression(args[0])
+        && args[0].elements.every((pair) => ts.isArrayLiteralExpression(pair) && pair.elements.length === 2) ? args[0].elements : null;
+      if (type && !args.length) return `new ${type}()`;
+      // new Map(pairs) of a list worked out elsewhere sets each of its pairs.
+      const pair = kept === 'Map' && source && !pairs && this.checker.isArrayType(source) ? this.checker.getTypeArguments(source)[0] : null;
+      if (type && pair && this.checker.isTupleType(pair) && this.checker.getTypeArguments(pair).length === 2) {
+        const maker = this.isMixedTuple(pair) ? `mapOfEntries<${type.slice(4, -1)}>` : `mapOfPairs<${type.slice(4, -1).split(', ')[0]}>`;
+        if (this.usePixi(maker.split('<')[0])) return `${maker}(${this.emit(args[0])})`;
+      }
+      // new Map([[key, value]]) sets each pair, and new Set(list) adds each item.
+      if (type && pairs) return `new ${type}()${pairs.map((pair) => `.set(${this.emit(pair.elements[0])}, ${this.emit(pair.elements[1])})`).join('')}`;
+      // A parameter that takes a set or a list of the same items is a set here.
+      const asSet = !!source?.isUnion() && source.types.some((part) => /^(Readonly)?Set$/.test(part.getSymbol()?.name ?? ''));
+      if (type && kept === 'Set' && (this.checker.isArrayType(source) || source.getSymbol()?.name === 'Set' || asSet) && this.usePixi('setOf')) {
+        return `setOf<${type.slice(4, -1)}>(${this.emit(args[0])}${this.checker.isArrayType(source) ? '' : '.values()'})`;
+      }
+    }
     if (className === 'Array' && args.length === 1 && !node.typeArguments && this.isNumber(args[0])) {
-      const wanted = this.checker.getContextualType(node);
+      // A list filled as it is made is the list its slot wants.
+      const filled = ts.isPropertyAccessExpression(node.parent) && node.parent.name.text === 'fill' && ts.isCallExpression(node.parent.parent);
+      const wanted = this.checker.getContextualType(filled ? node.parent.parent : node);
       const type = wanted && this.typeName(this.checker.getNonNullableType(wanted), node);
       const size = this.isIntExpression(args[0]) ? this.emit(args[0]) : `<i32>${this.parenthesized(args[0])}`;
       if (type) return `new ${type}(${size})`;
@@ -3979,12 +5867,17 @@ class Porter {
     if (self) parts.push(`self: ${self.type}`);
     fn.parameters.forEach((param, index) => {
       if (ts.isIdentifier(param.name) && param.name.text === 'this') return;
-      if (!ts.isIdentifier(param.name) && (!this.unpack(param.name, '', []) || !ts.isBlock(fn.body))) {
+      if (!ts.isIdentifier(param.name) && !this.unpack(param.name, '', [])) {
         this.report(param, 'a destructured parameter has no mechanical port; take the object and read its fields', true);
         parts.push(param.getText(this.sf));
         return;
       }
       const name = !ts.isIdentifier(param.name) ? this.unpackedName(fn, param) : this.isBoxedParameter(param) ? `${param.name.text}_` : param.name.text;
+      const later = this.laterDefault(param);
+      if (later) {
+        parts.push(later === 'f64' ? `${name}: f64 = NaN` : `${name}_: ${later}? = null`);
+        return;
+      }
       const init = param.initializer ? ` = ${this.emit(param.initializer)}` : '';
       const used = ts.isIdentifier(param.name) && this.isLooseObject(param) ? this.usageType(this.checker.getSymbolAtLocation(param.name)) : null;
       if (used) {
@@ -4061,8 +5954,22 @@ class Porter {
     if (fn.type) return this.emit(fn.type);
     const signature = this.checker.getSignatureFromDeclaration(fn);
     const type = signature ? this.checker.getReturnTypeOfSignature(signature) : null;
+    // An object made for a slot is what the slot's type says it is.
+    const made = type ? this.checker.getNonNullableType(type) : null;
+    const wanted = made?.getSymbol()?.name === '__object' && (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))
+      ? this.checker.getContextualType(fn)?.getCallSignatures()[0]?.getReturnType() : null;
+    // A list mapped for a slot holds what the slot's list holds.
+    const call = fn.parent;
+    const list = made?.getSymbol()?.name === '__object' && ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression)
+      && call.expression.name.text === 'map' ? this.checker.getContextualType(call) : null;
+    const held = list && this.checker.isArrayType(this.checker.getNonNullableType(list))
+      ? this.checker.getTypeArguments(this.checker.getNonNullableType(list))[0] : null;
+    const element = held && held.getProperties().length && !(held.flags & ts.TypeFlags.TypeParameter) ? this.typeName(held, fn) : null;
+    if (element) return element;
+    const slot = wanted && this.checker.getNonNullableType(wanted).getProperties().length ? this.typeName(wanted, fn) : null;
+    if (slot) return slot;
     const name = type ? this.typeName(type, fn) : null;
-    if (name) return name;
+    if (name) return name === 'void?' ? 'void' : name;
     const returned = type && !(type.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined)) ? this.returnedType(fn) : null;
     if (returned) return returned;
     if (type && !(type.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined))) {
@@ -4092,12 +5999,21 @@ class Porter {
       && parent.expression.name.text === 'map';
     const result = contextual && !mapsArray ? '' : `: ${this.returnTypeOf(node)}`;
     let body = this.emit(node.body);
-    if (ts.isCallExpression(parent) && ts.isPropertyAccessExpression(parent.expression) && parent.expression.name.text === 'sort') {
-      // A comparator answers with a whole number here.
-      if (ts.isBlock(node.body)) this.report(node, 'a sort comparator must return a whole number');
-      else body = `<i32>Math.sign(${body})`;
+    const unpacked = ts.isBlock(node.body) ? [] : this.unpackedParameters(node);
+    if (unpacked.length) {
+      const answers = !(this.checker.getSignatureFromDeclaration(node)?.getReturnType().flags & ts.TypeFlags.Void);
+      body = `{ ${unpacked.join(' ')} ${answers ? 'return ' : ''}${body}; }`;
     }
-    return `${asyncPrefix}(${params})${result} => ${body}`;
+    if (this.isSortComparator(node) && !ts.isBlock(node.body)) body = `<i32>Math.sign(${body})`;
+    const code = `${asyncPrefix}(${params})${result} => ${body}`;
+    // A function that is one side of an operator is read as one only inside parentheses.
+    return ts.isBinaryExpression(parent) && parent.operatorToken.kind !== ts.SyntaxKind.EqualsToken ? `(${code})` : code;
+  }
+
+  isSortComparator(fn) {
+    const parent = fn?.parent;
+    return !!parent && (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) && ts.isCallExpression(parent)
+      && ts.isPropertyAccessExpression(parent.expression) && parent.expression.name.text === 'sort';
   }
 
   // A callback with fewer parameters than its slot gets the rest added.
@@ -4127,7 +6043,9 @@ class Porter {
       if (decl && ts.isParameter(decl) && decl.questionToken) break;
       const type = this.typeName(paramType, at, false);
       if (!type) break;
-      out.push({ name: p.name, type });
+      // A list hands its callbacks the index as a whole number.
+      const counted = p.name === 'index' && type === 'f64' && /\/lib\.es[^/]*\.d\.ts$/.test(decl?.getSourceFile().fileName ?? '');
+      out.push({ name: p.name, type: counted ? 'i32' : type });
     }
     return out;
   }
@@ -4148,20 +6066,62 @@ class Porter {
     if (this.methods.has(node)) return '';
     if (!this.nested.has(node)) {
       // A module level function keeps its form.
+      const reported = this.diagnostics.length;
       const params = this.emitParameters(node, { contextual: false });
       const asyncPrefix = node.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) ? 'async ' : '';
       const exported = node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ? 'export ' : '';
-      return `${exported}${asyncPrefix}function ${node.name.text}${this.typeParameterList(node)}(${params}): ${this.returnTypeOf(node)} ${this.emit(node.body)}`;
+      const before = reported;
+      const text = `${exported}${asyncPrefix}function ${node.name.text}${this.typeParameterList(node)}(${params}): ${this.returnTypeOf(node)} ${this.emit(node.body)}`;
+      const unported = this.diagnostics.slice(before).filter((d) => d.fatal).length;
+      // A function with no mechanical port that nothing in the project uses is left out, which a port of part of a library runs into.
+      if (unported && ts.isSourceFile(node.parent) && !this.isUsed(node.name)) {
+        this.diagnostics.length = before;
+        this.report(node, `'${node.name.text}' is left out: nothing in the project uses it, and ${unported} of its lines have no mechanical port`);
+        return `// ${node.name.text} is left out: nothing in the project uses it.`;
+      }
+      return text;
     }
     const params = this.emitParameters(node, { contextual: false });
     const asyncPrefix = node.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) ? 'async ' : '';
     return `const ${node.name.text} = ${asyncPrefix}(${params}): ${this.returnTypeOf(node)} => ${this.emit(node.body)};`;
   }
 
+  // A statement that only adds a name to the page's global object, or takes one off it.
+  setsGlobal(expression) {
+    const onGlobal = (node) => {
+      let holder = node;
+      while (ts.isParenthesizedExpression(holder) || ts.isAsExpression(holder) || ts.isNonNullExpression(holder)) holder = holder.expression;
+      return ts.isIdentifier(holder) && holder.text === 'globalThis';
+    };
+    const named = (node) => (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && onGlobal(node.expression);
+    if (ts.isDeleteExpression(expression)) return named(expression.expression);
+    if (ts.isBinaryExpression(expression) && expression.operatorToken.kind === ts.SyntaxKind.EqualsToken) return named(expression.left);
+    return ts.isCallExpression(expression) && expression.expression.getText(this.sf) === 'Object.defineProperty'
+      && !!expression.arguments[0] && onGlobal(expression.arguments[0]);
+  }
+
   emitExpressionStatement(node) {
     const expression = node.expression;
     const swap = this.emitSwap(expression);
     if (swap) return swap;
+    if (this.setsGlobal(expression)) {
+      this.report(expression, 'this sets a name on globalThis, which nothing here can read, so it is not kept');
+      return '{}';
+    }
+    // An awaited call on something that may be missing waits only where there is a promise to wait for.
+    if (ts.isAwaitExpression(expression) && ts.isCallExpression(expression.expression) && this.inOptionalChain(expression.expression)) {
+      const call = this.emit(expression.expression);
+      if (call.includes('?.')) return `{ const awaited_ = ${call}; if (awaited_) await awaited_; }`;
+    }
+    // `void promise` runs the promise and lets it go.
+    if (ts.isVoidExpression(expression)) return ts.isCallExpression(expression.expression) ? `${this.emit(expression.expression)};` : '{}';
+    if (ts.isBinaryExpression(expression) && expression.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      && ts.isPropertyAccessExpression(expression.left) && this.isAugmentedField(expression.left)) {
+      const read = this.readsAugmented(this.checker.getSymbolAtLocation(expression.left.name));
+      this.report(expression.left, read ? `'${expression.left.name.text}' is added to a library class, which has no such field here; keep it beside the object`
+        : `'${expression.left.name.text}' is added to a library class and nothing reads it, so it is not kept`, read);
+      if (!read) return '{}';
+    }
     if (ts.isBinaryExpression(expression) && [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken].includes(expression.operatorToken.kind)) {
       const test = this.truthy(expression.left);
       const negated = expression.operatorToken.kind === ts.SyntaxKind.BarBarToken ? `!(${test})` : test;
@@ -4242,7 +6202,7 @@ class Porter {
               const expected = this.expectedParameters(node, signature);
               const current = this.padTo.get(decl) ?? [];
               if (!this.slotParams.has(decl)) this.slotParams.set(decl, expected);
-              if (!this.methods.has(decl) && expected.length > Math.max(decl.parameters.length, current.length)) {
+              if (!this.methods.has(decl) && !this.isCalled(decl) && expected.length > Math.max(decl.parameters.length, current.length)) {
                 this.padTo.set(decl, expected);
               }
             }
@@ -4252,6 +6212,29 @@ class Porter {
       ts.forEachChild(node, visitUses);
     };
     visitUses(this.sf);
+  }
+
+  // Whether a function is called somewhere as written, so it cannot grow the parameters of a slot it is handed to.
+  isCalled(fn) {
+    return this.facts.called.has(ts.isFunctionDeclaration(fn) ? fn : fn.parent);
+  }
+
+  // A called function handed to a slot of more parameters, wrapped in one that takes them all, or null.
+  wrappedForSlot(node) {
+    const parent = node.parent;
+    if (!(ts.isCallExpression(parent) || ts.isNewExpression(parent)) || !parent.arguments?.includes(node)) return null;
+    const symbol = aliased(this.checker, this.checker.getSymbolAtLocation(node));
+    const decl = this.functionOf(symbol);
+    // A function held in a parameter or a field keeps the parameters its type names.
+    const held = !decl && symbol?.valueDeclaration && (ts.isParameter(symbol.valueDeclaration) || ts.isPropertyDeclaration(symbol.valueDeclaration))
+      ? this.checker.getNonNullableType(this.checker.getTypeAtLocation(node)).getCallSignatures()[0] : null;
+    if (!held && (!decl || this.selfFns.has(decl) || this.methods.has(decl) || !this.isCalled(decl))) return null;
+    const signature = this.checker.getContextualType(node)?.getCallSignatures()[0];
+    const expected = signature ? this.expectedParameters(node, signature) : [];
+    const own = held ? held.parameters.length : decl.parameters.length;
+    if (expected.length <= own) return null;
+    const names = expected.map((p, index) => (index < own ? p.name : `_${p.name}`));
+    return `(${names.join(', ')}) => ${node.text}(${names.slice(0, own).join(', ')})`;
   }
 
   functionOf(symbol) {
@@ -4642,24 +6625,28 @@ class Porter {
 
   // One declaration for each name a destructured parameter binds, or null when a pattern is not plain names.
   unpack(pattern, source, lines) {
-    if (!ts.isObjectBindingPattern(pattern)) return null;
-    for (const element of pattern.elements) {
-      if (element.dotDotDotToken || element.initializer || (element.propertyName && !ts.isIdentifier(element.propertyName))) return null;
-      const access = `${source}.${(element.propertyName ?? element.name).text}`;
-      if (ts.isIdentifier(element.name)) lines.push(`const ${element.name.text} = ${access};`);
-      else if (!this.unpack(element.name, access, lines)) return null;
-    }
-    return lines;
+    return this.bindPattern(pattern, source, 'const', lines, this.isLoose(this.checker.getTypeAtLocation(pattern)));
+  }
+
+  // Whether a constructor is of a class whose interface became its base class, which it must now call.
+  needsSuper(fn) {
+    const clauses = ts.isConstructorDeclaration(fn) ? fn.parent.heritageClauses ?? [] : [];
+    const implemented = clauses.find((c) => c.token === ts.SyntaxKind.ImplementsKeyword);
+    return !!implemented && !clauses.some((c) => c.token === ts.SyntaxKind.ExtendsKeyword)
+      && implemented.types.some((type) => this.isBaseInterface(aliased(this.checker, this.checker.getSymbolAtLocation(type.expression))));
   }
 
   unpackedParameters(fn) {
-    const lines = [];
+    const lines = this.needsSuper(fn) ? ['super();'] : [];
     for (const param of fn.parameters) {
       if (!ts.isIdentifier(param.name)) this.unpack(param.name, this.unpackedName(fn, param), lines);
       else if (this.isBoxedParameter(param)) {
         const type = this.typeName(this.checker.getTypeAtLocation(param), param);
-        this.useRive('rive/box', 'Box');
-        lines.push(`const ${param.name.text} = new Box<${type}>(${param.name.text}_);`);
+        lines.push(`const ${param.name.text} = new ${this.useBox()}<${type}>(${param.name.text}_);`);
+      } else if (this.laterDefault(param) === 'f64') {
+        lines.push(`if (isNaN(${param.name.text})) ${param.name.text} = ${this.emit(param.initializer)};`);
+      } else if (this.laterDefault(param)) {
+        lines.push(`const ${param.name.text} = ${param.name.text}_ ?? ${this.emit(param.initializer)};`);
       }
     }
     return lines;
@@ -4682,7 +6669,7 @@ class Porter {
   collectImports() {
     for (const statement of this.sf.statements) {
       if (!ts.isImportDeclaration(statement)) continue;
-      const module = statement.moduleSpecifier.text;
+      const module = this.ownModule(statement.moduleSpecifier) ?? statement.moduleSpecifier.text;
       const bindings = statement.importClause?.namedBindings;
       if (module.startsWith('@esotericsoftware/spine-')) {
         // Spine is a library of its own, under its own licence, beside lib.
@@ -4701,12 +6688,13 @@ class Porter {
         if (bindings && ts.isNamedImports(bindings)) {
           for (const element of bindings.elements) {
             const name = (element.propertyName ?? element.name).text;
+            if (element.propertyName) this.libraryAliases.set(this.checker.getSymbolAtLocation(element.name), TYPE_NAMES.get(name) ?? name);
             if (statement.importClause.isTypeOnly || element.isTypeOnly) {
               // Type names are imported again where a type is written.
               continue;
             }
             if (TYPE_NAMES.has(name)) {
-              if (TYPE_NAMES.get(name) !== 'f64') this.pixiImports.add(TYPE_NAMES.get(name));
+              if (!['f64', 'string'].includes(TYPE_NAMES.get(name))) this.pixiImports.add(TYPE_NAMES.get(name));
             } else if (libExports().has(name)) {
               this.pixiImports.add(name);
             } else {
@@ -4723,17 +6711,38 @@ class Porter {
         // Plugins are built in, so only gsap itself is imported.
         if (module === 'gsap') this.pixiImports.add('gsap');
         if (module === 'gsap/CustomEase') this.pixiImports.add('CustomEase');
+      } else if (module === 'jsonc-parser') {
+        // The library stands in for the package's parse.
+        for (const element of bindings?.elements ?? []) {
+          if ((element.propertyName ?? element.name).text === 'parse') this.libraryAliases.set(this.checker.getSymbolAtLocation(element.name), 'parseJsonc');
+          else this.report(element, `pixi-as has no '${element.name.text}' of jsonc-parser yet`, true);
+        }
       } else if (module === 'typed-signals') {
         // Signal itself is imported as the arity class each use of it becomes.
         for (const element of bindings?.elements ?? []) {
           if (libExports().has(element.name.text)) this.pixiImports.add(element.name.text);
         }
+      } else if (module.startsWith('.') && /\.jsonc?$/.test(module) && statement.importClause && !(bindings && ts.isNamedImports(bindings))) {
+        this.importJson(statement, module);
+      } else if (module.startsWith('.') && module.endsWith('?raw') && statement.importClause?.name && !bindings) {
+        this.importText(statement, module.slice(0, -4));
+      } else if (module.startsWith('.') && ASSET_FILE.test(module) && statement.importClause?.name && !bindings) {
+        // A bundler hands an imported image, sound or font over as its address, which here is the file's name.
+        const source = path.resolve(path.dirname(this.sf.fileName), module);
+        this.assetImports.set(this.checker.getSymbolAtLocation(statement.importClause.name), path.basename(module));
+        if (fs.existsSync(source) && LOADABLE_FILE.test(module)) this.data.push({ asset: source });
+        else this.report(statement, `'${path.basename(module)}' is a kind of file nothing here loads; load another in its place`);
+      } else if (module.startsWith('.') && bindings && ts.isNamespaceImport(bindings) && !statement.importClause.name) {
+        this.importedNames.add(bindings.name.text);
+        this.otherImports.push(this.withoutTypeMarks(statement));
       } else if (module.startsWith('.') && !(bindings && ts.isNamedImports(bindings))) {
-        this.report(statement, module.endsWith('.json') ? 'a JSON file has no port; write its data as code'
+        this.report(statement, module.endsWith('.json') ? 'only the whole of a JSON file is imported here; read its fields from that'
           : 'only named imports port mechanically', true);
         this.otherImports.push(`// ${statement.getText(this.sf)}`);
       } else if (module.startsWith('.')) {
-        const kept = bindings.elements.filter((element) => !this.isDictInterface(aliased(this.checker, this.checker.getSymbolAtLocation(element.name))));
+        const from = (element) => aliased(this.checker, this.checker.getSymbolAtLocation(element.name));
+        const kept = bindings.elements.filter((element) => !this.isDictInterface(from(element)) && !this.isLibraryPoint(from(element)));
+        if (kept.length < bindings.elements.length && bindings.elements.some((element) => this.isLibraryPoint(from(element)))) this.pixiImports.add('Point');
         for (const element of kept) this.importedNames.add(element.name.text);
         if (kept.length === bindings.elements.length) {
           this.otherImports.push(this.withoutTypeMarks(statement).replace(/^import\s+type\b/, 'import'));
@@ -4748,9 +6757,49 @@ class Porter {
     }
   }
 
+  // A JSON file imported whole is a module beside the port with one function, which parses the file when first called.
+  importJson(statement, module) {
+    const file = path.basename(module, path.extname(module));
+    let name = `${file.replace(/[^A-Za-z0-9]+(.)?/g, (_, next) => (next ?? '').toUpperCase()).replace(/^(\d)/, '_$1')}Json`;
+    while (this.takenNames.has(name)) name += '_';
+    this.takenNames.add(name);
+    const from = `${module.slice(0, -path.extname(module).length)}_json`;
+    const clause = statement.importClause;
+    for (const binding of [clause.name, clause.namedBindings?.name]) {
+      if (binding) this.jsonImports.set(this.checker.getSymbolAtLocation(binding), name);
+    }
+    this.data.push({ source: path.resolve(path.dirname(this.sf.fileName), module), module: from, name });
+    this.otherImports.push(`import { ${name} } from '${from}';`);
+  }
+
+  // A file a bundler imports as its text is a module beside the port with one function, which answers the text.
+  importText(statement, module) {
+    const file = path.basename(module).replace(/\.\w+$/, '');
+    let name = `${file.replace(/[^A-Za-z0-9]+(.)?/g, (_, next) => (next ?? '').toUpperCase()).replace(/^(\d)/, '_$1')}Text`;
+    while (this.takenNames.has(name)) name += '_';
+    this.takenNames.add(name);
+    const from = `${module.replace(/\.\w+$/, '')}_text`;
+    this.textImports.set(this.checker.getSymbolAtLocation(statement.importClause.name), name);
+    this.data.push({ source: path.resolve(path.dirname(this.sf.fileName), module), module: from, name, text: true });
+    if (module.endsWith('.jsonc')) this.report(statement, `the text of '${path.basename(module)}' is kept as plain JSON, without its comments`);
+    this.otherImports.push(`import { ${name} } from '${from}';`);
+  }
+
+  // An alias of the project's tsconfig that lands on one of its own files, as the relative path AnimaScript imports by.
+  ownModule(specifier) {
+    if (specifier.text.startsWith('.')) return null;
+    const file = this.checker.getSymbolAtLocation(specifier)?.declarations?.find(ts.isSourceFile);
+    if (!file || !this.isOwnFile(file)) return null;
+    const relative = path.relative(path.dirname(this.sf.fileName), file.fileName).split(path.sep).join('/').replace(/\.(ts|tsx|js|mjs)$/, '');
+    return relative.startsWith('.') ? relative : `./${relative}`;
+  }
+
   // An import or export of another file, without the file extension and the `type` marks AnimaScript does not have.
   withoutTypeMarks(statement) {
-    return statement.getText(this.sf).replace(/\.(ts|js)(['"])/, '$2').replace(/([{,]\s*)type\s+(?=\w)/g, '$1');
+    const specifier = ts.isStringLiteral(statement) ? statement : statement.moduleSpecifier;
+    const own = specifier && ts.isStringLiteral(specifier) ? this.ownModule(specifier) : null;
+    const text = own ? statement.getText(this.sf).replace(specifier.getText(this.sf), `'${own}'`) : statement.getText(this.sf);
+    return text.replace(/\.(ts|js)(['"])/, '$2').replace(/([{,]\s*)type\s+(?=\w)/g, '$1');
   }
 
   reindent(code, sourceUnit, baseDepth) {
@@ -4818,7 +6867,8 @@ class Porter {
     const body = this.reindent(program.filter((s) => !isMethod(s)).map(full).join('').replace(/^\n+/, '').trimEnd(),
       unit, entry ? 1 : 2);
     const methods = [...this.methods.keys()].map((fn) => this.reindent(this.emitMethod(fn, unit), unit, entry ? 0 : 1));
-    const declared = new Set(this.sf.statements.map((s) => s.name?.text).filter(Boolean));
+    const declared = new Set(this.sf.statements
+      .map((s) => (s.name && !this.isLibraryPoint(this.checker.getSymbolAtLocation(s.name)) ? s.name.text : null)).filter(Boolean));
     const pixiNames = [...new Set([...this.pixiImports, ...this.extraPixi])]
       .filter((name) => !declared.has(name) && !this.spineImports.has(name)).sort((a, b) => a.localeCompare(b));
     const lines = [];
@@ -4857,7 +6907,7 @@ class Porter {
     // A dropped `extends` clause leaves its space behind.
     const tidy = code.replace(/^\n+/, '').replace(/\n{3,}/g, '\n\n').replace(/^((?:export )?class \w+) {2,}/gm, '$1 ')
       .replace(/^(export \* from .*;)\n\n(?=export \* from )/gm, '$1\n');
-    return { code: tidy, diagnostics: this.diagnostics, entry: !module, spine: this.spineImports.size > 0 };
+    return { code: tidy, diagnostics: this.diagnostics, entry: !module, spine: this.spineImports.size > 0, data: this.data };
   }
 }
 
@@ -4868,15 +6918,38 @@ function printDiagnostics(name, diagnostics) {
   return diagnostics.filter((d) => d.fatal).length;
 }
 
-function sourceFiles(dir, root = dir) {
+// The project's own declaration files: they port to nothing, and say what its module augmentations add.
+function declarationFiles(dir, root = dir) {
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    if (entry.name === 'node_modules' || entry.name.startsWith('.')) return [];
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) return declarationFiles(full, root);
+    return entry.name.endsWith('.d.ts') ? [path.relative(root, full)] : [];
+  });
+}
+
+// Tests are not part of the program a project ships; `skip` names more folders or files to leave out.
+function sourceFiles(dir, skip = [], root = dir) {
   const out = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) out.push(...sourceFiles(full, root));
-    else if (/\.(ts|tsx|js|mjs)$/.test(entry.name) && !entry.name.endsWith('.d.ts')) out.push(path.relative(root, full));
+    const relative = path.relative(root, full);
+    if (skip.some((part) => relative === part || relative.startsWith(`${part}${path.sep}`) || entry.name === part)) continue;
+    if (entry.isDirectory()) out.push(...sourceFiles(full, skip, root));
+    else if (/\.(ts|tsx|js|mjs)$/.test(entry.name) && !/\.(d|spec|test|fixtures)\.\w+$/.test(entry.name)) out.push(relative);
   }
   return out.sort();
+}
+
+// Copies one asset. A web font is unpacked into the font file it wraps, which is the kind a font asset is read as.
+function copyAsset(from, folder, name = path.basename(from)) {
+  if (!/\.(ttf|otf|woff2?)$/i.test(name)) return fs.copyFileSync(from, path.join(folder, name));
+  // CSS matches a font family whatever its case; the library looks one up lowercased.
+  const target = path.join(folder, name.toLowerCase());
+  const font = unpackWebFont(fs.readFileSync(from));
+  if (font) fs.writeFileSync(target.replace(/\.woff2?$/, font.extension), font.data);
+  else fs.copyFileSync(from, target);
 }
 
 // Copies an assets folder, dropping the {tags} AssetPack reads from file and folder names.
@@ -4886,10 +6959,8 @@ function copyAssets(from, to) {
     if (entry.name.startsWith('.')) continue;
     // A blob is named without its last extension, which is all that tells a Spine atlas or binary from the skeleton's JSON.
     const name = entry.name.replace(/\{[^}]*\}/g, '').replace(/\.atlas$/, '.atlas.txt').replace(/\.skel$/, '.skel.bin');
-    // CSS matches a font family whatever its case; the library looks one up lowercased.
-    const target = path.join(to, /\.(ttf|otf|woff2?)$/i.test(name) ? name.toLowerCase() : name);
-    if (entry.isDirectory()) copyAssets(path.join(from, entry.name), target);
-    else fs.copyFileSync(path.join(from, entry.name), target);
+    if (entry.isDirectory()) copyAssets(path.join(from, entry.name), path.join(to, name));
+    else copyAsset(path.join(from, entry.name), to, name);
   }
   for (const name of fs.readdirSync(to)) {
     if (name.endsWith('.atlas.txt')) straightenAtlas(path.join(to, name));
@@ -4950,6 +7021,9 @@ function straightenPng(file) {
 }
 
 const IMAGE_FILE = /\.(png|jpe?g|webp|svg)$/i;
+// Files a bundler imports by address, and those of them the library can load.
+const ASSET_FILE = /\.(png|jpe?g|webp|svg|gif|avif|astc|ktx2?|basis|mp3|wav|ogg|m4a|ttf|otf|woff2?)$/i;
+const LOADABLE_FILE = /\.(png|jpe?g|webp|svg|mp3|wav|ogg|ttf|otf|woff2?)$/i;
 
 // AssetPack folders tagged {m} are the bundles its manifest.json names; loose images are the default one.
 function assetBundles(from, bundle = 'default', bundles = new Map()) {
@@ -4987,18 +7061,53 @@ function writeManifest(from, outDir) {
 // The one file a project runs: main or index nearest the top, else a file nothing imports.
 function findProgram(sourceDir, files) {
   const depth = (f) => f.split(path.sep).length;
-  const named = files.filter((f) => /^(main|index|app)\.\w+$/i.test(path.basename(f))).sort((a, b) => depth(a) - depth(b));
-  if (named.length) return named[0];
   const imported = new Set();
   for (const file of files) {
     const text = fs.readFileSync(path.join(sourceDir, file), 'utf8');
     for (const m of text.matchAll(/from\s+['"](\.[^'"]+)['"]/g)) {
-      imported.add(path.normalize(path.join(path.dirname(file), m[1])).replace(/\.(ts|tsx|js|mjs)$/, ''));
+      const target = path.normalize(path.join(path.dirname(file), m[1])).replace(/\.(ts|tsx|js|mjs)$/, '');
+      imported.add(target).add(path.join(target, 'index'));
     }
   }
+  // An index file others import is the face of its folder, not the program.
+  const free = files.filter((f) => !/^index\.\w+$/i.test(path.basename(f)) || !imported.has(f.replace(/\.(ts|tsx|js|mjs)$/, '')));
+  const named = free.filter((f) => /^(main|index|app)\.\w+$/i.test(path.basename(f))).sort((a, b) => depth(a) - depth(b));
+  if (named.length) return named[0];
   const runs = (file) => ts.createSourceFile(file, fs.readFileSync(path.join(sourceDir, file), 'utf8'), ts.ScriptTarget.ESNext)
     .statements.some((s) => ts.isExpressionStatement(s));
-  return files.find((f) => !imported.has(f.replace(/\.(ts|tsx|js|mjs)$/, '')) && runs(f)) ?? null;
+  return free.find(runs) ?? null;
+}
+
+// A JSON file as a module: its text, parsed the first time it is asked for.
+// A JSONC document as the JSON it holds: its comments and the commas before a closing bracket only its parser reads.
+function plainJson(text) {
+  const bare = text.replace(/"(?:[^"\\]|\\.)*"|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (found) => (found[0] === '"' ? found : ' '));
+  return JSON.stringify(JSON.parse(bare.replace(/"(?:[^"\\]|\\.)*"|,(\s*[}\]])/g, (found, close) => close ?? found)));
+}
+
+function writeJsonModule(data, target, lib) {
+  if (fs.existsSync(target) || !fs.existsSync(data.source)) return;
+  let from = path.relative(path.dirname(target), lib).split(path.sep).join('/');
+  if (!from.startsWith('.')) from = `./${from}`;
+  const read = fs.readFileSync(data.source, 'utf8');
+  const source = data.source.endsWith('.jsonc') ? plainJson(read) : read;
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  if (data.text) {
+    fs.writeFileSync(target, `export function ${data.name}(): string {\n    return ${JSON.stringify(source)};\n}\n`);
+    return;
+  }
+  const text = JSON.stringify(JSON.parse(source)).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  fs.writeFileSync(target, [
+    `import { Json } from '${from}';`,
+    '',
+    'let parsed: Json? = null;',
+    '',
+    `export function ${data.name}(): Json {`,
+    `    if (parsed == null) parsed = Json.parse('${text}');`,
+    '    return parsed!;',
+    '}',
+    '',
+  ].join('\n'));
 }
 
 function portProject(sourceDir, outDir, flags) {
@@ -5012,16 +7121,31 @@ function portProject(sourceDir, outDir, flags) {
   let fatal = 0;
   let checks = 0;
   let spine = false;
-  const files = sourceFiles(sourceDir);
+  const files = sourceFiles(sourceDir, typeof flags.skip === 'string' ? flags.skip.split(',') : []);
   const entryFile = flags.entry ?? findProgram(sourceDir, files);
   const entry = entryFile?.replace(/\.(ts|tsx|js|mjs)$/, '');
-  const program = createProgram(files.map((file) => path.join(sourceDir, file)));
+  const program = createProgram([...files, ...declarationFiles(sourceDir)].map((file) => path.join(sourceDir, file)), projectPaths(sourceDir));
   for (const file of files) {
     const target = file.replace(/\.(ts|tsx|js|mjs)$/, '.as');
     const up = path.relative(path.dirname(path.join(outDir, target)), path.join(outDir, 'lib/pixi')).split(path.sep).join('/');
-    const result = portFile(path.join(sourceDir, file), { libPath: up.startsWith('.') ? up : `./${up}`, entry: file === entryFile, program });
+    let result;
+    try {
+      result = portFile(path.join(sourceDir, file), { libPath: up.startsWith('.') ? up : `./${up}`, entry: file === entryFile, program });
+    } catch (error) {
+      // One file the tool cannot read must not stop the rest of the project.
+      const where = (error.stack ?? '').split('\n').find((line) => line.includes('Porter.')) ?? '';
+      if (process.env.PORT_TRACE) console.error(error.stack);
+      console.error(`${file}  needs work  the tool failed on this file (${error.message}${where ? `, ${where.trim().split(' ')[1]}` : ''}); port it by hand`);
+      fatal++;
+      continue;
+    }
     fs.mkdirSync(path.dirname(path.join(outDir, target)), { recursive: true });
     fs.writeFileSync(path.join(outDir, target), result.code);
+    for (const data of result.data.filter((each) => !each.asset)) writeJsonModule(data, path.join(outDir, path.dirname(target), `${data.module}.as`), path.join(outDir, 'lib/pixi'));
+    for (const { asset } of result.data.filter((each) => each.asset)) {
+      fs.mkdirSync(path.join(outDir, 'assets'), { recursive: true });
+      copyAsset(asset, path.join(outDir, 'assets'));
+    }
     spine ||= result.spine;
     const failed = printDiagnostics(file, result.diagnostics);
     fatal += failed;
@@ -5056,7 +7180,7 @@ function main() {
   const [input, output] = args.filter((a) => !a.startsWith('--'));
   if (!input) {
     console.error('usage: node port.mjs <input.ts> [output.as] [--lib=<path to lib/pixi from the output>]');
-    console.error('       node port.mjs <source folder> <project folder> [--assets=<folder of images and fonts>] [--entry=<file>]');
+    console.error('       node port.mjs <source folder> <project folder> [--assets=<folder of images and fonts>] [--entry=<file>] [--skip=<folder or file>,...]');
     process.exit(2);
   }
   if (fs.statSync(input).isDirectory()) {

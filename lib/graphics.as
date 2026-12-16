@@ -8,7 +8,7 @@ import { parseColor, toRiveColor } from "./color";
 import { FillGradient } from "./gradient";
 import { Bounds, Matrix, Point, pointInPolygon } from "./math";
 import { drawSVG } from "./svg";
-import { OpacityScope, Texture } from "./texture";
+import { drawMesh, OpacityScope, Texture } from "./texture";
 
 export class FillStyle {
     color: f64 = 0xffffff;
@@ -1074,9 +1074,9 @@ function drawTextured(renderer: Renderer, blend: BlendMode, instruction: Instruc
             mesh = clip != null ? fillMesh(instruction) : strokeMesh(instruction);
             instruction.mesh = mesh;
         }
-        renderer.drawImageMesh(
-            image, ImageSampler(ImageWrap.repeat, ImageWrap.repeat, texture.source.filter),
-            mesh.vertices, mesh.uvs, mesh.triangles, blend, 1);
+        drawMesh(
+            renderer, image, ImageSampler(ImageWrap.repeat, ImageWrap.repeat, texture.source.filter),
+            mesh.vertices, mesh.uvs, mesh.triangles, blend);
     }
     renderer.restore();
 }

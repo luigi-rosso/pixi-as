@@ -4,7 +4,7 @@ import { TriangleBuffer, VertexBuffer } from "rive/image";
 import { Vector } from "rive/vector";
 import { Container, ContainerOptions } from "./container";
 import { Bounds, Matrix, Point } from "./math";
-import { Texture } from "./texture";
+import { drawMesh, Texture } from "./texture";
 
 // Pixi's typed arrays are arrays of f64 here, the type a ported program's numbers have.
 export class Buffer {
@@ -183,10 +183,7 @@ export class Mesh extends Container {
             }
         }
         if (this.drawTriangles.length == 0) return;
-        renderer.drawImageMesh(
-            image, texture.source.sampler,
-            this.drawVertices, this.drawUvs, this.drawTriangles,
-            blend, 1);
+        drawMesh(renderer, image, texture.source.sampler, this.drawVertices, this.drawUvs, this.drawTriangles, blend);
     }
 }
 

@@ -54,8 +54,8 @@ export const EDITS = {
     "Utils": [
         // Numbers are kept in plain lists, as spine-core does where typed arrays are missing.
         ["static SUPPORTS_TYPED_ARRAYS: bool = typeof (Float32Array) != \"undefined\";", "static SUPPORTS_TYPED_ARRAYS: bool = false;"],
-        ["        if (Utils.SUPPORTS_TYPED_ARRAYS)\n            return new Float32Array(size)\n        else {", "        {"],
-        ["        if (Utils.SUPPORTS_TYPED_ARRAYS)\n            return new Int16Array(size)\n        else {", "        {"],
+        ["        if (Utils.SUPPORTS_TYPED_ARRAYS)\n            return new Float32Array(<i32>size)\n        else {", "        {"],
+        ["        if (Utils.SUPPORTS_TYPED_ARRAYS)\n            return new Int16Array(<i32>size)\n        else {", "        {"],
         ["return Utils.SUPPORTS_TYPED_ARRAYS ? new Float32Array(array) : array;", "return array;"],
         // The fill value is `any` with a default of 0, which no one type parameter can be: lists of numbers are sized
         // with a zero and other lists name what fills them.

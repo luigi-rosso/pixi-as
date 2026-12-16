@@ -12,6 +12,7 @@ export * from "./json";
 export * from "./lang";
 export * from "./gsap";
 export * from "./math";
+export * from "./regexp";
 export * from "./mesh";
 export * from "./nine_slice_sprite";
 export * from "./render_texture";
