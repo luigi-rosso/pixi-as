@@ -79,6 +79,10 @@ class Navigation {`],
     "popups/SettingsPopup.as": [
         ["${APP_VERSION}", "0.0.1"],
     ],
+    // Our storage answers the stats themselves, where the game parses them from JSON.
+    "utils/userStats.as": [
+        ["if (!obj.truthy()) {", "if (!obj) {"],
+    ],
     "ui/TiledBackground.as": [
         ["this.sprite.tileTransform.rotation", "this.sprite.tileRotation"],
     ],

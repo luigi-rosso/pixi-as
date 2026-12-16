@@ -50,3 +50,8 @@ export class Dict<T> {
         return this.entries.values();
     }
 }
+
+// A number read by a key that may not be there, where NaN stands for one that was never set.
+export function dictNumber(dict: Dict<f64>, key: string): f64 {
+    return dict.has(key) ? dict[key] : NaN;
+}

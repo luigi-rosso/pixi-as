@@ -289,7 +289,8 @@ export class Assets {
     private static aliases: Map<string, string> = new Map<string, string>();
     private static bundles: Map<string, Array<AssetEntry>> = new Map<string, Array<AssetEntry>>();
 
-    private static resolve(source: string): string {
+    // The file an alias stands for.
+    static resolve(source: string): string {
         return Assets.aliases.has(source) ? Assets.aliases.get(source) : source;
     }
 
@@ -329,15 +330,23 @@ export class Assets {
         Assets.cache.set(name, texture);
     }
 
-    private static svgText(source: string): string {
-        let name = Assets.nameOf(source);
+    // A data file's bytes by its asset name, or null when the project has none.
+    static bytes(name: string): ArrayBuffer? {
         let context = Runtime.context;
         let blob = context != null ? context.blob(name) : null;
-        if (blob == null) {
-            Runtime.log("pixi: no SVG asset named '" + name + "' for " + source);
-            return "";
-        }
-        return String.UTF8.decode(blob.toArrayBuffer());
+        return blob != null ? blob.toArrayBuffer() : null;
+    }
+
+    static text(name: string): string? {
+        let bytes = Assets.bytes(name);
+        return bytes != null ? String.UTF8.decode(bytes) : null;
+    }
+
+    private static svgText(source: string): string {
+        let name = Assets.nameOf(source);
+        let text = Assets.text(name);
+        if (text == null) Runtime.log("pixi: no SVG asset named '" + name + "' for " + source);
+        return text != null ? text : "";
     }
 
     static get(source: string, data: AssetData? = null): Texture {

@@ -7,12 +7,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import ts from 'typescript';
 import { cssColor } from './colors.mjs';
 
 const TOOLS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PIXI_TYPES = path.join(TOOLS_DIR, 'node_modules/pixi.js/lib/index.d.ts');
 const LIB_DIR = path.join(TOOLS_DIR, '../lib');
+const SPINE_DIR = path.join(TOOLS_DIR, '../spine');
+const SPINE_TYPES = path.join(SPINE_DIR, 'port/types');
 const GSAP_TYPES = path.join(TOOLS_DIR, 'types/gsap.d.ts');
 const GLOBAL_TYPES = path.join(TOOLS_DIR, 'types/globals.d.ts');
 const FILTERS_TYPES = path.join(TOOLS_DIR, 'types/pixi-filters.d.ts');
@@ -36,6 +39,13 @@ const TYPE_NAMES = new Map([
   ['TextStyleOptions', 'TextStyle'],
   ['TweenTarget', 'Tweenable'],
 ]);
+
+// JavaScript's typed arrays, which AnimaScript has under the same names.
+const TYPED_ARRAYS = new Set(['Float32Array', 'Float64Array', 'Int8Array', 'Int16Array', 'Int32Array', 'Uint8Array', 'Uint8ClampedArray',
+  'Uint16Array', 'Uint32Array']);
+
+// JavaScript's object forms of its plain values, written as types where the plain one is meant.
+const BOXED = new Map([['Number', 'f64'], ['String', 'string'], ['Boolean', 'bool']]);
 
 // Browser event types, which are all one class in the library.
 const DOM_EVENTS = new Set(['Event', 'UIEvent', 'KeyboardEvent', 'MouseEvent', 'PointerEvent', 'TouchEvent', 'WheelEvent']);
@@ -144,7 +154,24 @@ function classValue(node, checker) {
   return symbol && symbol.flags & ts.SymbolFlags.Class && symbol.valueDeclaration ? symbol : null;
 }
 
+// Whether a written type is `any`, alone or among others.
+function writesAny(type) {
+  return !!type && (type.kind === ts.SyntaxKind.AnyKeyword || (ts.isUnionTypeNode(type) && type.types.some(writesAny)));
+}
+
+// An enum named where a value goes, as in `Kind[name]` or `lookup(Kind, name)`, or null.
+function enumValue(node, checker) {
+  const parent = node.parent;
+  if (!parent || !ts.isExpression(node) || ts.isPropertyAccessExpression(parent) || ts.isTypeNode(parent) || ts.isQualifiedName(parent)
+    || ts.isEnumDeclaration(parent) || ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent) || ts.isTypeQueryNode(parent)) return null;
+  const symbol = aliased(checker, checker.getSymbolAtLocation(node));
+  return symbol && symbol.flags & ts.SymbolFlags.Enum && symbol.declarations?.some(ts.isEnumDeclaration) ? symbol : null;
+}
+
 const TEXT_POSITIONS = new Set(['charAt', 'charCodeAt', 'codePointAt', 'substring', 'substr', 'slice']);
+const LIST_POSITIONS = new Set(['splice', 'slice']);
+// Searches whose second argument is the place to start from.
+const SEARCHES = new Set(['indexOf', 'lastIndexOf', 'includes', 'startsWith']);
 
 // The symbol of what a constructor type makes.
 function madeBy(type) {
@@ -155,7 +182,8 @@ function madeBy(type) {
 function factsOf(program) {
   if (projectFacts.has(program)) return projectFacts.get(program);
   const checker = program.getTypeChecker();
-  const facts = { implemented: new Set(), classValues: new Set(), keyed: new Set(), dataShapes: [], structural: new Map(), partial: new Set() };
+  const facts = { implemented: new Set(), classValues: new Set(), enumValues: new Set(), keyed: new Set(), dataShapes: [], structural: new Map(),
+    partial: new Set() };
   const visit = (node) => {
     // A named object type that holds only data, which an unnamed one of the same fields can go by.
     const members = ts.isInterfaceDeclaration(node) && !node.heritageClauses ? node.members
@@ -179,6 +207,8 @@ function factsOf(program) {
       for (const type of node.types) facts.implemented.add(aliased(checker, checker.getSymbolAtLocation(type.expression)));
     }
     if (ts.isIdentifier(node)) {
+      const named = enumValue(node, checker);
+      if (named) facts.enumValues.add(named);
       const symbol = classValue(node, checker);
       if (symbol) facts.classValues.add(symbol);
       // A class handed to a slot for classes of an interface implements it without saying so.
@@ -204,7 +234,7 @@ function factsOf(program) {
   return facts;
 }
 
-function createProgram(fileNames) {
+export function createProgram(fileNames) {
   const options = {
     target: ts.ScriptTarget.ESNext,
     module: ts.ModuleKind.ESNext,
@@ -220,11 +250,20 @@ function createProgram(fileNames) {
     baseUrl: TOOLS_DIR,
     paths: { 'pixi.js': [PIXI_TYPES], 'pixi-filters': [FILTERS_TYPES], 'pixi-filters/*': [FILTERS_TYPES], '@pixi/sound': [SOUND_TYPES], '@pixi/ui': [UI_TYPES],
       'typed-signals': [SIGNALS_TYPES], gsap: [GSAP_TYPES], 'gsap/CustomEase': [path.join(TOOLS_DIR, 'types/gsap-custom-ease.d.ts')],
-      'gsap/*': [GSAP_TYPES], '@esotericsoftware/spine-pixi-v8': [path.join(TOOLS_DIR, 'types/spine.d.ts')] },
+      'gsap/*': [GSAP_TYPES], '@esotericsoftware/spine-pixi-v8': [path.join(SPINE_TYPES, 'spine-pixi-v8.d.ts')],
+      '@esotericsoftware/spine-core': [path.join(SPINE_TYPES, 'core/index.d.ts')] },
     typeRoots: [path.join(TOOLS_DIR, 'node_modules/@types')],
     types: [],
   };
-  return ts.createProgram([...fileNames, GLOBAL_TYPES], options);
+  const host = ts.createCompilerHost(options);
+  const read = host.readFile;
+  // The port measures indentation in spaces, so a source indented with tabs is read with four for each.
+  host.readFile = (fileName) => {
+    const text = read(fileName);
+    return text === undefined || fileName.includes('/node_modules/') || fileName.endsWith('.d.ts') ? text
+      : text.replace(/^\t+/gm, (tabs) => '    '.repeat(tabs.length));
+  };
+  return ts.createProgram([...fileNames, GLOBAL_TYPES], options, host);
 }
 
 // `entry` says whether the file is the program; left out, the file's own shape decides.
@@ -246,6 +285,7 @@ class Porter {
     this.boxed = new Set();
     this.intSymbols = new Set();
     this.pixiImports = new Set();
+    this.spineImports = new Set();
     this.extraPixi = new Set();
     this.unit = this.indentUnit();
     this.riveImports = new Map();
@@ -288,10 +328,24 @@ class Porter {
     this.facts = factsOf(program);
     // Callbacks written out as loop bodies, where `return` moves on to the next item.
     this.loopBodies = new Set();
+    // Whether each value typed `any` is a Json.
+    this.jsonNodes = new Map();
+    this.anyParameters = new Map();
+    this.anyFields = new Map();
+    // What to write for a jump to a label, after a statement a jump leaves, and around what a jump skips.
+    this.labelJumps = new Map();
+    this.labelExits = new Map();
+    this.labelGuards = new Map();
+    this.labelGuardEnds = new Set();
   }
 
   isOwnFile(file) {
     return !file.isDeclarationFile && !this.program.isSourceFileFromExternalLibrary(file);
+  }
+
+  // Spine is ported from its own source, so what it declares keeps its name whatever the library calls by it.
+  isSpine(symbol) {
+    return !!symbol?.declarations?.some((d) => d.getSourceFile().fileName.startsWith(SPINE_TYPES));
   }
 
   // Imports a name another file of the project exports, unless this file already has it.
@@ -609,7 +663,7 @@ class Porter {
   typeName(type, at, register = true, hint = 'item') {
     const checker = this.checker;
     const flags = type.flags;
-    if (flags & ts.TypeFlags.NumberLike) return 'f64';
+    if (flags & ts.TypeFlags.NumberLike) return this.enumName(type, register) ?? 'f64';
     if (flags & ts.TypeFlags.StringLike) return 'string';
     if (flags & ts.TypeFlags.BooleanLike) return 'bool';
     if (flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined)) return 'void';
@@ -622,7 +676,9 @@ class Porter {
     if (type.isUnion()) {
       const parts = type.types.filter((t) => !(t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)));
       const nullable = parts.length !== type.types.length;
-      const names = [...new Set(parts.map((t) => this.typeName(t, at, register, hint)))];
+      let names = [...new Set(parts.map((t) => this.typeName(t, at, register, hint)))];
+      // Code that takes a list of numbers or a typed array of them takes the list here.
+      if (names.includes('Array<f64>') && names.every((name) => name === 'Array<f64>' || TYPED_ARRAYS.has(name))) names = ['Array<f64>'];
       if (names.length > 1 && !names.includes(null)) {
         const shared = this.sharedBase(parts);
         const name = shared ? this.typeName(shared, at, register, hint) : null;
@@ -656,7 +712,11 @@ class Porter {
     const dict = this.dictValue(type, at, register);
     if (dict) return `Dict<${dict}>`;
     const symbol = type.aliasSymbol ?? type.getSymbol();
-    if (symbol && DOM_EVENTS.has(symbol.name) && !symbol.declarations?.some((d) => d.getSourceFile() === this.sf)) {
+    if (this.isSpine(symbol)) {
+      if (register) this.spineImports.add(symbol.name);
+      return symbol.name;
+    }
+    if (symbol && DOM_EVENTS.has(symbol.name) && !symbol.declarations?.some((d) => this.isOwnFile(d.getSourceFile()))) {
       if (register) this.usePixi('DomEvent');
       return 'DomEvent';
     }
@@ -669,16 +729,25 @@ class Porter {
         const inner = this.typeName(checker.getTypeArguments(type)[0], at, register) ?? 'void';
         return `Promise<${inner}>`;
       }
-      if (TYPE_NAMES.has(name)) name = TYPE_NAMES.get(name);
-      if (name === 'f64') return name;
-      if (libExports().has(name)) {
-        if (register) this.usePixi(name);
-        return name;
+      const decl = symbol.declarations?.[0];
+      const file = decl?.getSourceFile();
+      // A name the project declares is its own, whatever the library calls by it.
+      if (!file || !this.isOwnFile(file)) {
+        if (TYPE_NAMES.has(name)) name = TYPE_NAMES.get(name);
+        if (name === 'f64') return name;
+        if (libExports().has(name)) {
+          if (register) this.usePixi(name);
+          return name;
+        }
       }
       const signal = this.signalName(type, at, null, register);
       if (signal !== undefined) return signal;
-      const decl = symbol.declarations?.[0];
-      const file = decl?.getSourceFile();
+      if (name === 'ArrayLike' && file?.isDeclarationFile) {
+        const element = this.typeName(checker.getTypeArguments(type)[0], at, register, hint);
+        return element ? `Array<${element}>` : null;
+      }
+      if (TYPED_ARRAYS.has(name) && file?.isDeclarationFile) return name;
+      if (BOXED.has(name) && file?.isDeclarationFile) return BOXED.get(name);
       if ((name === 'Map' || name === 'Set') && file?.isDeclarationFile) {
         const args = checker.getTypeArguments(type).map((t) => this.typeName(t, at, register));
         return args.length > 0 && args.every(Boolean) ? `${name}<${args.join(', ')}>` : null;
@@ -692,6 +761,20 @@ class Porter {
       }
     }
     return null;
+  }
+
+  // The project's own enum of numbers a value belongs to, which it stays here.
+  enumName(type, register = true) {
+    if (!(type.isUnion() ? type.types : [type]).every((t) => t.flags & ts.TypeFlags.EnumLike && t.flags & ts.TypeFlags.NumberLike)) return null;
+    const owner = (t) => (t.symbol && t.symbol.flags & ts.SymbolFlags.EnumMember ? t.symbol.parent : t.symbol);
+    const symbol = owner(type) ?? (type.isUnion() ? owner(type.types[0]) : null);
+    const decl = symbol?.declarations?.find((d) => ts.isEnumDeclaration(d));
+    if (!decl || !this.isOwnFile(decl.getSourceFile()) || (type.isUnion() && type.types.some((t) => owner(t) !== symbol && t.symbol !== symbol))) return null;
+    if (decl.getSourceFile() !== this.sf) {
+      if (!(ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Export)) return null;
+      if (register) this.useLocal(symbol.name, decl.getSourceFile());
+    }
+    return symbol.name;
   }
 
   // typed-signals' Signal<(a: A, b: B) => void> is the library's Signal2<A, B>, one class per handler arity.
@@ -775,14 +858,15 @@ class Porter {
     return value;
   }
 
-  dictType(node) {
+  dictType(node, register = true) {
     let inner = node;
     while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
+    if (ts.isIdentifier(inner) && enumValue(inner, this.checker)) return 'Dict<f64>';
     if (ts.isIdentifier(inner)) {
       const inferred = this.inferredDict(this.symbolOf(inner));
       if (inferred) return inferred;
     }
-    const value = this.dictValue(this.checker.getNonNullableType(this.checker.getTypeAtLocation(inner)), inner);
+    const value = this.dictValue(this.checker.getNonNullableType(this.checker.getTypeAtLocation(inner)), inner, register);
     return value ? `Dict<${value}>` : null;
   }
 
@@ -887,8 +971,16 @@ class Porter {
       return `Dict<${this.emit(node.typeArguments[1])}>`;
     }
     if (['Partial', 'Required', 'Readonly'].includes(name) && node.typeArguments?.length === 1) return this.emit(node.typeArguments[0]);
+    if (name === 'ArrayLike' && node.typeArguments?.length === 1) return `Array<${this.emit(node.typeArguments[0])}>`;
+    if (!node.typeArguments && BOXED.has(name) && !this.checker.getSymbolAtLocation(node.typeName)?.declarations?.some((d) => this.isOwnFile(d.getSourceFile()))) {
+      return BOXED.get(name);
+    }
     if (name === 'NodeJS.Timeout' || name === 'NodeJS.Timer') return 'f64';
     const symbol = aliased(this.checker, this.checker.getSymbolAtLocation(node.typeName));
+    if (this.isSpine(symbol)) {
+      this.spineImports.add(symbol.name);
+      return this.emitChildren(node);
+    }
     const own = symbol?.declarations?.some((d) => this.isOwnFile(d.getSourceFile()));
     if (DOM_EVENTS.has(name) && !own) {
       this.usePixi('DomEvent');
@@ -899,6 +991,10 @@ class Porter {
     }
     if (own && symbol.declarations.some((d) => ts.isInterfaceDeclaration(d) && d.members.some((m) => ts.isConstructSignatureDeclaration(m)))) {
       return this.emitComputedType(node);
+    }
+    if (own && this.isDictInterface(symbol)) {
+      this.usePixi('Dict');
+      return `Dict<${node.typeArguments?.length === 1 ? this.emit(node.typeArguments[0]) : this.emit(symbol.declarations[0].members[0].type)}>`;
     }
     const signal = this.emitSignal(node, this.checker.getTypeFromTypeNode(node));
     if (signal) return signal;
@@ -925,7 +1021,7 @@ class Porter {
   }
 
   emitForIn(node) {
-    if (!this.dictType(node.expression)) return this.emitChildren(node);
+    if (!this.dictType(node.expression) && !this.isJson(node.expression)) return this.emitChildren(node);
     return `${this.slice(node.getStart(this.sf), node.initializer.getStart(this.sf))}${this.emit(node.initializer)} of `
       + `${this.emit(node.expression)}.keys()${this.slice(node.expression.end, node.statement.getStart(this.sf))}`
       + this.emit(node.statement);
@@ -956,6 +1052,10 @@ class Porter {
     }
     const known = this.typeName(this.checker.getTypeAtLocation(node), node, true, hint);
     if (known) return known;
+    if (this.isJson(inner)) {
+      this.usePixi('Json');
+      return 'Json';
+    }
     if (this.isSheetLoad(inner)) {
       this.usePixi('Spritesheet');
       return 'Spritesheet';
@@ -987,6 +1087,8 @@ class Porter {
       if (decl && ts.isVariableDeclaration(decl) && decl.initializer) return this.expressionType(decl.initializer);
       const loop = decl && ts.isVariableDeclaration(decl) ? decl.parent.parent : null;
       if (loop && ts.isForOfStatement(loop)) return this.expressionType(loop.expression)?.match(/^Array<(.*)>$/)?.[1] ?? null;
+      // Declared bare, it is what the code goes on to assign it.
+      if (loop && !decl.type && !ts.isForInStatement(loop)) return this.inferVariableType(decl);
     }
     if (ts.isElementAccessExpression(node)) return this.expressionType(node.expression)?.match(/^Array<(.*)>$/)?.[1] ?? null;
     if (ts.isArrayLiteralExpression(node) && node.elements.length > 0) {
@@ -1026,7 +1128,7 @@ class Porter {
     const visit = (node) => {
       if (found || (ts.isFunctionLike(node) && node !== fn)) return;
       if (ts.isReturnStatement(node) && node.expression) {
-        found = this.expressionType(node.expression) ?? (this.isNumber(node.expression) ? 'f64' : null);
+        found = this.expressionType(node.expression) ?? (this.isNumber(node.expression) ? 'f64' : this.isBooleanish(node.expression) ? 'bool' : null);
       }
       ts.forEachChild(node, visit);
     };
@@ -1050,17 +1152,22 @@ class Porter {
       if (name) return name;
     }
     const candidates = [];
+    const classes = [];
     const visit = (node) => {
       if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
         && ts.isIdentifier(node.left) && this.symbolOf(node.left) === symbol) {
         const assigned = this.expressionType(node.right);
         if (assigned) candidates.push(assigned);
+        classes.push(this.checker.getNonNullableType(this.checker.getTypeAtLocation(node.right)));
       }
       ts.forEachChild(node, visit);
     };
     visit(this.sf);
     if (candidates.length > 0) {
       name = candidates[0];
+      // A variable that is handed several classes holds the class they all extend.
+      const shared = new Set(candidates).size > 1 && classes.every((type) => type.isClass()) ? this.sharedBase(classes) : null;
+      if (shared) name = this.typeName(shared, decl) ?? name;
       if (startsNull && !name.endsWith('?') && name !== 'f64' && name !== 'bool') name += '?';
       return name;
     }
@@ -1089,8 +1196,83 @@ class Porter {
   }
 
   emit(node) {
+    let code = this.emitValue(node);
+    // What a jump to a label needs written around the statements it leaves and skips.
+    const exits = this.labelExits.get(node);
+    if (exits) {
+      const indent = this.indentOf(node);
+      const listed = ts.isBlock(node.parent) || ts.isCaseOrDefaultClause(node.parent) || ts.isSourceFile(node.parent);
+      code = listed ? [code, ...exits].join(`\n${indent}`) : `{ ${[code, ...exits].join(' ')} }`;
+    }
+    if (this.labelGuards.has(node)) code = `if (!${this.labelGuards.get(node)}) {\n${this.indentOf(node)}${code}`;
+    if (this.labelGuardEnds.has(node)) code = `${code}\n${this.indentOf(node)}}`;
+    return code;
+  }
+
+  // A whole number handed to a function's own type parameter is the f64 JavaScript means, where AnimaScript would infer an integer.
+  emitNumber(node) {
+    const call = node.parent;
+    if (this.isIntegerLiteral(node) && ts.isCallExpression(call) && !call.typeArguments && call.arguments.includes(node)) {
+      const fn = this.checker.getResolvedSignature(call)?.declaration;
+      const type = fn?.parameters?.[call.arguments.indexOf(node)]?.type;
+      if (type && ts.isTypeReferenceNode(type) && fn.typeParameters?.some((p) => p.name.text === type.typeName.getText())) {
+        return `<f64>${node.getText(this.sf)}`;
+      }
+    }
+    return node.getText(this.sf);
+  }
+
+  // AnimaScript has no labels. A jump to one sets a flag and leaves the nearest loop or switch; each statement it
+  // leaves on the way out passes the flag on, and what it skips beside the labelled statement runs only without it.
+  emitLabeled(node) {
+    const label = node.label.text;
+    const target = node.statement;
+    const isLoop = ts.isIterationStatement(target, false);
+    const flags = new Set();
+    const leaves = (statement) => ts.isIterationStatement(statement, false) || ts.isSwitchStatement(statement);
+    const exit = (statement, line) => this.labelExits.set(statement, [...new Set([...(this.labelExits.get(statement) ?? []), line])]);
+    const visit = (jump) => {
+      if (ts.isFunctionLike(jump)) return;
+      ts.forEachChild(jump, visit);
+      if (!(ts.isBreakStatement(jump) || ts.isContinueStatement(jump)) || jump.label?.text !== label) return;
+      const continues = ts.isContinueStatement(jump);
+      let between = [];
+      for (let current = jump.parent; current !== target; current = current.parent) if (leaves(current)) between.push(current);
+      // `continue` passes through a switch on its own.
+      if (continues && between.every((statement) => ts.isSwitchStatement(statement))) between = [];
+      if (between.length === 0 && isLoop) {
+        this.labelJumps.set(jump, continues ? 'continue;' : 'break;');
+        return;
+      }
+      const flag = `${label}${continues ? 'Continue' : 'Break'}_`;
+      flags.add(flag);
+      this.labelJumps.set(jump, between.length ? `{ ${flag} = true; break; }` : `${flag} = true;`);
+      between.forEach((statement, index) => {
+        if (index < between.length - 1) exit(statement, `if (${flag}) break;`);
+        else if (isLoop) exit(statement, continues ? `if (${flag}) { ${flag} = false; continue; }` : `if (${flag}) break;`);
+      });
+      if (isLoop) return;
+      for (let child = between.at(-1) ?? jump; child !== target; child = child.parent) {
+        const rest = ts.isBlock(child.parent) ? child.parent.statements.slice(child.parent.statements.indexOf(child) + 1) : [];
+        if (!rest.length) continue;
+        if (this.labelGuards.has(rest[0]) || this.labelGuardEnds.has(rest.at(-1))) {
+          this.report(jump, 'two jumps to a label skip the same statements; restructure by hand', true);
+          continue;
+        }
+        this.labelGuards.set(rest[0], flag);
+        this.labelGuardEnds.add(rest.at(-1));
+      }
+    };
+    visit(target);
+    const indent = this.indentOf(node);
+    return [...flags].map((flag) => `let ${flag}: bool = false;\n${indent}`).join('') + this.emit(target);
+  }
+
+  emitValue(node) {
     const forwarded = this.emitForwarded(node);
     if (forwarded) return forwarded;
+    const json = this.emitJson(node);
+    if (json) return json;
     // JavaScript reads an optional number as false when it is missing, zero or NaN.
     if ((ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) && node.parent && this.isCondition(node)
       && !this.isDeclarationName(node) && this.isOptionalNumber(node)) {
@@ -1110,6 +1292,11 @@ class Porter {
     }
     const narrowed = this.emitNarrowed(node);
     if (narrowed) return narrowed;
+    const subclass = this.narrowedClass(node);
+    if (subclass) return `(${this.emitNode(node)} as ${subclass})`;
+    if (this.isNarrowedLocal(node)) return `${this.emitNode(node)}!`;
+    const cast = this.numberAsEnum(node);
+    if (cast) return `<${cast}><i32>(${this.emitNode(node)})`;
     if (this.isTextPosition(node)) return `<i32>(${this.emitNode(node)})`;
     if (this.isPointLookalike(node)) {
       this.usePixi('Point');
@@ -1119,12 +1306,321 @@ class Porter {
     return this.emitNode(node);
   }
 
-  // A place in a string is an integer here.
+  // Whether a value TypeScript types as `any` is one the code says is `any`: declared so, parsed from JSON, or read
+  // from such a value. It is a Json here. A value that is `any` only for want of a type is not one.
+  isJson(node) {
+    if (!node || !ts.isExpression(node) || !(this.checker.getTypeAtLocation(node).flags & ts.TypeFlags.Any)) return false;
+    return this.readsJson(node, new Set());
+  }
+
+  // An `any` that fills in a generic's type parameter, which no value read from JSON can be.
+  standsForType(node) {
+    const parent = node.parent;
+    if (ts.isTypeParameterDeclaration(parent) || ts.isConstructorTypeNode(parent)) return true;
+    return ts.isTypeReferenceNode(parent) && !['Array', 'ReadonlyArray', 'Record', 'Map'].includes(parent.typeName.getText(this.sf))
+      && !this.isDictInterface(this.checker.getSymbolAtLocation(parent.typeName));
+  }
+
+  // Whether a declaration's written type is `any`. A function's `any` parameter that every call hands one type is that type,
+  // and an `any` variable started from a typed value is that value.
+  saysAny(decl) {
+    if (!writesAny(decl?.type)) return false;
+    if (ts.isVariableDeclaration(decl) && decl.initializer && !(this.checker.getTypeAtLocation(decl.initializer).flags & ts.TypeFlags.Any)) return false;
+    if (ts.isPropertyDeclaration(decl)) return this.anyField(decl) === 'Json';
+    return !ts.isParameter(decl) || this.anyParameter(decl) === 'Json';
+  }
+
+  // The type of a field the code types `any`: the one type every store in the project hands it, or a Json.
+  anyField(decl) {
+    if (this.anyFields.has(decl)) return this.anyFields.get(decl);
+    this.anyFields.set(decl, 'Json');
+    const symbol = this.checker.getSymbolAtLocation(decl.name);
+    const handed = decl.initializer ? [this.expressionType(decl.initializer)] : [];
+    const visit = (node) => {
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(node.left)
+        && this.checker.getSymbolAtLocation(node.left.name) === symbol && !isAbsent(node.right)) handed.push(this.expressionType(node.right));
+      ts.forEachChild(node, visit);
+    };
+    for (const file of this.program.getSourceFiles()) if (this.isOwnFile(file)) visit(file);
+    let type = handed.length > 0 && handed.every((name) => name && name === handed[0]) ? handed[0] : 'Json';
+    if (type !== 'Json' && !decl.initializer && this.defaultValue(type) === 'null' && !type.endsWith('?')) type += '?';
+    this.anyFields.set(decl, type);
+    return type;
+  }
+
+  // The type of a parameter the code types `any`: the one type every call in this file hands it, or a Json.
+  anyParameter(param) {
+    const fn = param.parent;
+    const index = fn.parameters.indexOf(param);
+    if (!ts.isFunctionDeclaration(fn) && !ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) return 'Json';
+    if (this.anyParameters.has(param)) return this.anyParameters.get(param);
+    this.anyParameters.set(param, 'Json');
+    const handed = this.handedTypes(fn, index);
+    const type = handed.length > 0 && handed.every((name) => name && name === handed[0]) ? handed[0] : 'Json';
+    this.anyParameters.set(param, type);
+    return type;
+  }
+
+  readsJson(node, seen) {
+    if (this.jsonNodes.has(node)) return this.jsonNodes.get(node);
+    if (seen.has(node)) return false;
+    seen.add(node);
+    const saysAny = (decl) => this.saysAny(decl);
+    const any = (expression) => !!(this.checker.getTypeAtLocation(expression).flags & ts.TypeFlags.Any);
+    const answer = () => {
+      if (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node)) return this.readsJson(node.expression, seen);
+      if (ts.isIdentifier(node)) {
+        const decl = this.checker.getSymbolAtLocation(node)?.valueDeclaration;
+        if (!decl || !(ts.isParameter(decl) || ts.isVariableDeclaration(decl) || ts.isPropertyDeclaration(decl))) return false;
+        if (decl.type || !ts.isVariableDeclaration(decl)) return saysAny(decl);
+        const loop = decl.parent.parent;
+        if (ts.isForOfStatement(loop)) return this.readsJson(loop.expression, seen);
+        return !!decl.initializer && !ts.isForInStatement(loop) && this.readsJson(decl.initializer, seen);
+      }
+      if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+        if (any(node.expression)) return this.readsJson(node.expression, seen);
+        if (ts.isPropertyAccessExpression(node)) return saysAny(this.checker.getSymbolAtLocation(node.name)?.valueDeclaration);
+        // An item of a list the code declares as a list of `any`.
+        const list = ts.isIdentifier(node.expression) ? this.checker.getSymbolAtLocation(node.expression)?.valueDeclaration : null;
+        const element = list?.type && this.checker.isArrayType(this.checker.getTypeFromTypeNode(list.type))
+          ? this.checker.getTypeArguments(this.checker.getTypeFromTypeNode(list.type))[0] : null;
+        return !!element && !!(element.flags & ts.TypeFlags.Any);
+      }
+      if (ts.isCallExpression(node)) {
+        if (node.expression.getText() === 'JSON.parse') return true;
+        const fn = this.checker.getResolvedSignature(node)?.declaration;
+        if (!fn || fn.type || !fn.body || !this.isOwnFile(fn.getSourceFile())) return saysAny(fn);
+        let found = false;
+        const visit = (child) => {
+          if (found || (ts.isFunctionLike(child) && child !== fn)) return;
+          if (ts.isReturnStatement(child) && child.expression && any(child.expression)) found = this.readsJson(child.expression, seen);
+          ts.forEachChild(child, visit);
+        };
+        visit(fn);
+        return found;
+      }
+      if (ts.isConditionalExpression(node)) return this.readsJson(node.whenTrue, seen) || this.readsJson(node.whenFalse, seen);
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) return this.readsJson(node.left, seen);
+      return false;
+    };
+    const found = answer();
+    this.jsonNodes.set(node, found);
+    return found;
+  }
+
+  // How a Json is read where a type is wanted: the name of the Json method that answers as that type.
+  jsonReader(type) {
+    if (!type || type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return null;
+    const bare = this.checker.getNonNullableType(type);
+    const missing = bare !== type;
+    const named = this.enumName(bare);
+    if (named) return `<${named}><i32>`;
+    if (bare.flags & ts.TypeFlags.NumberLike) return 'num';
+    if (bare.flags & ts.TypeFlags.StringLike) return missing ? 'textOrNull' : 'text';
+    if (bare.flags & ts.TypeFlags.BooleanLike) return 'flag';
+    if (this.checker.isArrayType(bare) && this.checker.getTypeArguments(bare)[0].flags & ts.TypeFlags.Any) return 'list';
+    const list = { 'Array<f64>': 'numbers', 'Array<string>': 'texts' }[this.typeName(bare, this.sf, false)];
+    return list ? `${list}${missing ? 'OrNull' : ''}` : null;
+  }
+
+  // The reader a Json takes from where it stands, or null where it stays a Json.
+  jsonWanted(node) {
+    const parent = node.parent;
+    const typeOf = (expression) => this.checker.getTypeAtLocation(expression);
+    if (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent) || ts.isForStatement(parent)) {
+      return parent.expression === node || parent.condition === node ? 'truthy' : null;
+    }
+    if (ts.isConditionalExpression(parent)) return parent.condition === node ? 'truthy' : this.isJson(parent) ? this.jsonWanted(parent) : null;
+    if (ts.isPrefixUnaryExpression(parent)) return parent.operator === ts.SyntaxKind.ExclamationToken ? 'truthy' : 'num';
+    if (ts.isPostfixUnaryExpression(parent)) return 'num';
+    if (ts.isTemplateSpan(parent)) return 'text';
+    if (ts.isForOfStatement(parent)) return parent.expression === node ? 'list' : null;
+    if (ts.isSwitchStatement(parent)) {
+      const label = parent.caseBlock.clauses.find((clause) => ts.isCaseClause(clause))?.expression;
+      return label ? this.jsonReader(typeOf(label)) : null;
+    }
+    if (ts.isAsExpression(parent) || ts.isTypeAssertionExpression(parent)) return this.jsonReader(this.checker.getTypeFromTypeNode(parent.type));
+    if ((ts.isVariableDeclaration(parent) || ts.isPropertyDeclaration(parent) || ts.isParameter(parent)) && parent.initializer === node) {
+      return parent.type ? this.jsonReader(this.checker.getTypeFromTypeNode(parent.type)) : null;
+    }
+    if (ts.isReturnStatement(parent)) {
+      const fn = this.enclosingFunction(node);
+      return fn && !ts.isSourceFile(fn) && fn.type ? this.jsonReader(this.checker.getTypeFromTypeNode(fn.type)) : null;
+    }
+    if (ts.isElementAccessExpression(parent)) {
+      if (parent.argumentExpression !== node || this.isJson(parent.expression)) return null;
+      return this.dictType(parent.expression) ? 'text' : 'num';
+    }
+    if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(node)) {
+      return this.jsonReader(this.checker.getContextualType(node));
+    }
+    if (ts.isArrayLiteralExpression(parent) || ts.isPropertyAssignment(parent)) return this.jsonReader(this.checker.getContextualType(node));
+    if (!ts.isBinaryExpression(parent)) return null;
+    const kind = parent.operatorToken.kind;
+    const other = parent.left === node ? parent.right : parent.left;
+    if (kind === ts.SyntaxKind.AmpersandAmpersandToken || kind === ts.SyntaxKind.BarBarToken) return this.isCondition(node) ? 'truthy' : null;
+    if (kind === ts.SyntaxKind.EqualsToken) return parent.right === node ? this.jsonReader(typeOf(parent.left)) : null;
+    if (kind === ts.SyntaxKind.QuestionQuestionToken || kind === ts.SyntaxKind.InstanceOfKeyword || kind === ts.SyntaxKind.InKeyword
+      || kind === ts.SyntaxKind.CommaToken) return null;
+    if (kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment) {
+      return parent.right === node ? this.jsonReader(typeOf(parent.left)) ?? 'num' : null;
+    }
+    if (kind >= ts.SyntaxKind.EqualsEqualsToken && kind <= ts.SyntaxKind.ExclamationEqualsEqualsToken) {
+      return isAbsent(other) || this.isJson(other) ? null : this.jsonReader(typeOf(other));
+    }
+    if (kind === ts.SyntaxKind.PlusToken && this.isString(other)) return 'text';
+    return 'num';
+  }
+
+  // The Json a value is, before anything reads it as a type.
+  emitJsonValue(node) {
+    if (ts.isNonNullExpression(node)) return this.emit(node.expression);
+    if (ts.isPropertyAccessExpression(node) && this.isJson(node.expression) && !(ts.isCallExpression(node.parent) && node.parent.expression === node)) {
+      return `${this.emit(node.expression)}.get('${node.name.text}')`;
+    }
+    if (ts.isElementAccessExpression(node) && this.isJson(node.expression)) {
+      const key = node.argumentExpression;
+      const read = this.isJson(key) ? 'item' : this.isString(key) ? 'get' : 'at';
+      return `${this.emit(node.expression)}.${read}(${this.emit(key)})`;
+    }
+    if (ts.isCallExpression(node) && node.expression.getText(this.sf) === 'JSON.parse') {
+      this.usePixi('Json');
+      return `Json.parse(${node.arguments.map((argument) => this.emit(argument)).join(', ')})`;
+    }
+    return null;
+  }
+
+  // A value going where the code says `any` goes, as a Json.
+  jsonFor(node) {
+    if (!ts.isExpression(node) || !node.parent || this.isJson(node) || this.checker.getTypeAtLocation(node).flags & ts.TypeFlags.Any) return null;
+    const parent = node.parent;
+    const saysAny = (decl) => this.saysAny(decl);
+    let wanted = false;
+    if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(node)) {
+      const fn = this.checker.getResolvedSignature(parent)?.declaration;
+      wanted = !!fn && this.isOwnFile(fn.getSourceFile()) && saysAny(fn.parameters?.[parent.arguments.indexOf(node)]);
+    } else if (ts.isBinaryExpression(parent) && parent.right === node) {
+      const kind = parent.operatorToken.kind;
+      wanted = (kind === ts.SyntaxKind.EqualsToken || kind === ts.SyntaxKind.QuestionQuestionToken)
+        && this.isJson(parent.left) && !ts.isElementAccessExpression(parent.left) && !ts.isPropertyAccessExpression(parent.left);
+    } else if (ts.isVariableDeclaration(parent) && parent.initializer === node) {
+      wanted = saysAny(parent);
+    } else if (ts.isReturnStatement(parent)) {
+      const fn = this.enclosingFunction(node);
+      wanted = !!fn && !ts.isSourceFile(fn) && saysAny(fn);
+    } else if (ts.isConditionalExpression(parent) && parent.condition !== node) {
+      wanted = this.isJson(parent) && this.jsonWanted(parent) === null;
+    }
+    if (!wanted) return null;
+    this.usePixi('Json');
+    if (isAbsent(node)) return node.kind === ts.SyntaxKind.NullKeyword ? 'Json.NULL' : 'Json.UNDEFINED';
+    return `Json.of(${this.emitNode(node)})`;
+  }
+
+  // A value the code types as `any` is a Json: a read of it goes through the Json, and it is read as the type
+  // of the place it stands in.
+  emitJson(node) {
+    const made = this.jsonFor(node);
+    if (made) return made;
+    if (ts.isTypeOfExpression(node) && this.isJson(node.expression)) return `${this.emit(node.expression)}.typeOf()`;
+    if (ts.isBinaryExpression(node) && (this.isJson(node.left) || this.isJson(node.right))) {
+      const kind = node.operatorToken.kind;
+      const strict = kind === ts.SyntaxKind.EqualsEqualsEqualsToken || kind === ts.SyntaxKind.ExclamationEqualsEqualsToken;
+      const equals = kind === ts.SyntaxKind.EqualsEqualsToken || kind === ts.SyntaxKind.EqualsEqualsEqualsToken;
+      if (strict || equals || kind === ts.SyntaxKind.ExclamationEqualsToken) {
+        const [value, other] = this.isJson(node.left) ? [node.left, node.right] : [node.right, node.left];
+        if (isAbsent(other)) {
+          const test = !strict ? 'absent' : other.kind === ts.SyntaxKind.NullKeyword ? 'isNull' : 'defined';
+          return `${equals === (test === 'defined') ? '!' : ''}${this.emit(value)}.${test}`;
+        }
+        if (this.isJson(other)) return `${equals ? '' : '!'}${this.emit(value)}.same(${this.emit(other)})`;
+      }
+      if (kind === ts.SyntaxKind.QuestionQuestionToken && this.isJson(node.left)) {
+        const left = this.emit(node.left);
+        const whole = isAbsent(node.right) ? left : `${left}.or(${this.emit(node.right)})`;
+        const reader = this.jsonWanted(node);
+        return reader ? this.readJson(whole, reader) : whole;
+      }
+    }
+    // A Json that TypeScript narrowed to a plain type by a test is read as that type.
+    if (ts.isIdentifier(node) && ts.isExpression(node) && node.parent && !this.isDeclarationName(node) && !this.isJson(node)
+      && !ts.isTypeOfExpression(node.parent) && this.saysAny(this.checker.getSymbolAtLocation(node)?.valueDeclaration)) {
+      const reader = this.jsonReader(this.checker.getTypeAtLocation(node));
+      if (reader) return this.readJson(this.emitNode(node), reader);
+    }
+    if (!this.isJson(node) || ts.isParenthesizedExpression(node.parent) || ts.isNonNullExpression(node.parent)
+      || ts.isConditionalExpression(node)) return null;
+    const value = this.emitJsonValue(node) ?? this.emitNode(node);
+    const reader = this.jsonWanted(node);
+    return reader ? this.readJson(value, reader) : value;
+  }
+
+  readJson(value, reader) {
+    return reader.startsWith('<') ? `${reader}${value}.num()` : `${value}.${reader}()`;
+  }
+
+  // The enum a plain number is handed to, which TypeScript lets pass and AnimaScript wants cast.
+  numberAsEnum(node) {
+    if (!ts.isExpression(node) || !node.parent || ts.isParenthesizedExpression(node.parent) || this.isWriteTarget(node)
+      || (ts.isBinaryExpression(node.parent) && node.parent.right === node)) return null;
+    const type = this.checker.getTypeAtLocation(node);
+    if (!(type.flags & ts.TypeFlags.NumberLike) || type.flags & ts.TypeFlags.EnumLike || this.enumName(type, false)) return null;
+    const wanted = this.checker.getContextualType(node);
+    return wanted && !(wanted.flags & ts.TypeFlags.Any) ? this.enumName(this.checker.getNonNullableType(wanted), true) : null;
+  }
+
+  // A variable that may be missing and that TypeScript knows is there, by a test a loop made AnimaScript forget.
+  isNarrowedLocal(node) {
+    if (!ts.isIdentifier(node) || !node.parent || (ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node)
+      || this.isWriteTarget(node) || ts.isNonNullExpression(node.parent)) return false;
+    const symbol = this.symbolOf(node);
+    const decl = symbol?.valueDeclaration;
+    if (!decl || !ts.isVariableDeclaration(decl) || this.fields.has(symbol) || this.boxed.has(symbol)) return false;
+    const declared = this.checker.getTypeOfSymbol(symbol);
+    const here = this.checker.getTypeAtLocation(node);
+    const bare = this.checker.getNonNullableType(declared);
+    if (declared === bare || here !== this.checker.getNonNullableType(here) || here.flags & ts.TypeFlags.Any) return false;
+    return !(bare.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Any | ts.TypeFlags.TypeParameter))
+      && !this.enumName(bare, false) && !this.provenThere(node, symbol);
+  }
+
+  // The subclass TypeScript narrowed a value to by a test AnimaScript does not follow, which takes a cast here.
+  // AnimaScript follows `if (local instanceof Class)` and nothing wider.
+  narrowedClass(node) {
+    if (!(ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) || !node.parent || this.isDeclarationName(node)
+      || this.isWriteTarget(node) || !ts.isExpression(node) || ts.isTypeNode(node.parent) || ts.isExpressionWithTypeArguments(node.parent)) return null;
+    const symbol = ts.isIdentifier(node) ? this.symbolOf(node) : this.checker.getSymbolAtLocation(node.name);
+    const decl = symbol?.valueDeclaration;
+    if (!decl || !(ts.isVariableDeclaration(decl) || ts.isParameter(decl) || ts.isPropertyDeclaration(decl))) return null;
+    const here = this.checker.getNonNullableType(this.checker.getTypeAtLocation(node));
+    const declared = this.checker.getNonNullableType(this.checker.getTypeOfSymbol(symbol));
+    if (here === declared || !here.isClass() || declared.flags & (ts.TypeFlags.Any | ts.TypeFlags.TypeParameter)
+      || !here.symbol.declarations?.every((d) => this.isOwnFile(d.getSourceFile()))) return null;
+    if (ts.isIdentifier(node) && this.isVariable(symbol)) {
+      const tests = (test) => (ts.isParenthesizedExpression(test) ? tests(test.expression)
+        : ts.isBinaryExpression(test) && test.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword
+          && ts.isIdentifier(test.left) && this.symbolOf(test.left) === symbol);
+      for (let child = node, parent = node.parent; parent && !ts.isFunctionLike(parent); child = parent, parent = parent.parent) {
+        if (ts.isIfStatement(parent) && child === parent.thenStatement && tests(parent.expression)) return null;
+      }
+    }
+    return this.typeName(here, node);
+  }
+
+  // A place in a string, a list or a DataView is an integer here.
   isTextPosition(node) {
     const call = node.parent;
-    return !!call && ts.isCallExpression(call) && call.arguments.includes(node) && ts.isPropertyAccessExpression(call.expression)
-      && TEXT_POSITIONS.has(call.expression.name.text) && this.isString(call.expression.expression)
-      && this.isNumber(node) && !this.isIntExpression(node);
+    if (!call || !ts.isCallExpression(call) || !ts.isPropertyAccessExpression(call.expression)) return false;
+    const method = call.expression.name.text;
+    const receiver = call.expression.expression;
+    const place = call.arguments.indexOf(node);
+    if (place < 0) return false;
+    const type = this.checker.getTypeAtLocation(receiver);
+    // A list's splice and slice count places the same way; what splice inserts comes after its first two.
+    const counted = method === 'fromCharCode' || (SEARCHES.has(method) && place === 1) || (TEXT_POSITIONS.has(method) && this.isString(receiver))
+      || (LIST_POSITIONS.has(method) && place < 2 && this.checker.isArrayType(type)) || (place === 0 && type.getSymbol()?.name === 'DataView');
+    const found = ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text.endsWith('ndexOf');
+    return counted && !found && this.isNumber(node) && !this.isIntExpression(node);
   }
 
   // Where `null` or `undefined` stands for a missing number.
@@ -1214,9 +1710,20 @@ class Porter {
       case ts.SyntaxKind.NumberKeyword: return 'f64';
       case ts.SyntaxKind.BooleanKeyword: return 'bool';
       case ts.SyntaxKind.AnyKeyword:
+        if (ts.isPropertyDeclaration(node.parent) && this.anyField(node.parent) !== 'Json') return this.anyField(node.parent);
+        if (!this.standsForType(node)) {
+          this.report(node, "'any' is taken as a value read from JSON; name the type if it is something else");
+          this.usePixi('Json');
+          return 'Json';
+        }
+      // falls through
       case ts.SyntaxKind.UnknownKeyword:
         this.report(node, `'${node.getText(this.sf)}' has no AnimaScript equivalent; name the type`, true);
         return node.getText(this.sf);
+      case ts.SyntaxKind.NumericLiteral: return this.emitNumber(node);
+      case ts.SyntaxKind.LabeledStatement: return this.emitLabeled(node);
+      case ts.SyntaxKind.BreakStatement:
+      case ts.SyntaxKind.ContinueStatement: return this.labelJumps.get(node) ?? this.emitChildren(node);
       case ts.SyntaxKind.EqualsEqualsEqualsToken: return '==';
       case ts.SyntaxKind.ExclamationEqualsEqualsToken: return '!=';
       case ts.SyntaxKind.UnionType: return this.emitUnionType(node);
@@ -1257,6 +1764,10 @@ class Porter {
       case ts.SyntaxKind.ThisKeyword: return this.emitThis(node);
       case ts.SyntaxKind.ConditionalExpression: return this.emitConditional(node);
       case ts.SyntaxKind.AsExpression: return this.emitAs(node);
+      case ts.SyntaxKind.NonNullExpression:
+        // A flag is never null here, so `!` after one says nothing.
+        return this.checker.getNonNullableType(this.checker.getTypeAtLocation(node.expression)).flags & ts.TypeFlags.BooleanLike
+          ? this.emit(node.expression) : this.emitChildren(node);
       case ts.SyntaxKind.ArrayType: return `Array<${this.emit(node.elementType)}>`;
       case ts.SyntaxKind.TypeReference: return this.emitTypeReference(node);
       case ts.SyntaxKind.TypeLiteral: return this.emitTypeLiteral(node);
@@ -1275,9 +1786,12 @@ class Porter {
       case ts.SyntaxKind.ArrayBindingPattern:
         this.report(node, 'destructuring has no mechanical port; declare each name', true);
         return this.emitChildren(node);
+      case ts.SyntaxKind.ExportDeclaration:
+        return node.moduleSpecifier ? this.withoutTypeMarks(node).replace(/^export\s+type\b/, 'export') : this.emitChildren(node);
       case ts.SyntaxKind.TryStatement:
         this.report(node, 'try/catch is not available; handle the failure another way', true);
         return this.emitChildren(node);
+      case ts.SyntaxKind.EnumDeclaration: return this.withEnumMembers(node, this.emitChildren(node));
       case ts.SyntaxKind.ClassDeclaration:
         if (this.enclosingFunction(node) && !ts.isSourceFile(this.enclosingFunction(node))) {
           this.report(node, 'a class declared inside a function must move to the top of the file', true);
@@ -1373,8 +1887,16 @@ class Porter {
       && decl.members.some((m) => m.questionToken) && !decl.members.some((m) => ts.isConstructSignatureDeclaration(m));
   }
 
+  // An interface that is one index signature is a Dict wherever it is named, and is not declared here.
+  isDictInterface(symbol) {
+    const decl = symbol?.declarations?.[0];
+    return !!decl && ts.isInterfaceDeclaration(decl) && !decl.heritageClauses && decl.members.length === 1
+      && ts.isIndexSignatureDeclaration(decl.members[0]) && (decl.typeParameters?.length ?? 0) <= 1;
+  }
+
   emitInterface(node) {
     const symbol = this.checker.getSymbolAtLocation(node.name);
+    if (this.isDictInterface(symbol)) return '';
     if (node.members.some((m) => ts.isConstructSignatureDeclaration(m))) {
       if (node.members.length > 1) {
         this.report(node, `'${node.name.text}' describes classes passed as values, which are Class<T> here; read its other members from an instance`, true);
@@ -1411,6 +1933,11 @@ class Porter {
     const implemented = clauses.find((c) => c.token === ts.SyntaxKind.ImplementsKeyword);
     const extended = clauses.find((c) => c.token === ts.SyntaxKind.ExtendsKeyword);
     const symbolOf = (type) => aliased(this.checker, this.checker.getSymbolAtLocation(type.expression));
+    for (const type of node === implemented ? node.types : []) {
+      if (symbolOf(type)?.flags & ts.SymbolFlags.Class) {
+        this.report(type, `'${type.getText(this.sf)}' is a class, which nothing implements here; extend it, or hand over an object of its members`, true);
+      }
+    }
     const bases = implemented ? implemented.types.filter((type) => this.isBaseInterface(symbolOf(type))) : [];
     if (bases.length === 0) return this.emitStructuralBase(node, extended) ?? this.emitChildren(node);
     const base = bases[0];
@@ -1448,6 +1975,21 @@ class Porter {
     if (new RegExp(`\\b${used.name}\\b`).test(header)) return code;
     this.useLocal(used.name, decl.getSourceFile());
     return `${header}${/\bimplements\b/.test(header) ? ',' : ' implements'} ${used.name} ${code.slice(open)}`;
+  }
+
+  // An enum the code passes around or reads by name gets a dictionary of its members' numbers beside it.
+  withEnumMembers(node, code) {
+    const symbol = this.checker.getSymbolAtLocation(node.name);
+    if (!this.facts.enumValues.has(symbol)) return code;
+    if (!node.members.every((member) => ts.isIdentifier(member.name) && typeof this.checker.getConstantValue(member) === 'number')) {
+      this.report(node, `'${node.name.text}' is used as a value, which only an enum of numbers can be here`, true);
+      return code;
+    }
+    this.usePixi('Dict');
+    const name = node.name.text;
+    const exported = node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ? 'export ' : '';
+    const sets = node.members.map((member) => `.set('${member.name.text}', ${name}.${member.name.text})`).join('');
+    return `${code}\n\n${this.indentOf(node)}${exported}const ${name}Members: Dict<f64> = new Dict<f64>()${sets};`;
   }
 
   // A class the code passes around gets a value standing for it, and says which one it is as `constructor` does.
@@ -1531,6 +2073,7 @@ class Porter {
     const parts = node.types.filter((t) => !(ts.isLiteralTypeNode(t) && t.literal.kind === ts.SyntaxKind.NullKeyword)
       && t.kind !== ts.SyntaxKind.UndefinedKeyword);
     const nullable = parts.length !== node.types.length;
+    if (parts.some((t) => t.kind === ts.SyntaxKind.AnyKeyword)) return this.emit(parts.find((t) => t.kind === ts.SyntaxKind.AnyKeyword));
     const names = [...new Set(parts.map((t) => (ts.isLiteralTypeNode(t) && ts.isStringLiteral(t.literal) ? 'string' : this.emit(t))))];
     if (names.length !== 1) {
       const resolved = this.typeName(this.checker.getTypeFromTypeNode(node), node, true, this.typeHint(node));
@@ -1561,7 +2104,38 @@ class Porter {
     return node.parent.body ? this.parameterText(node) : this.emitChildren(node);
   }
 
+  // The method of an own base class or interface that a method stands in for.
+  overridden(method) {
+    if (!ts.isClassLike(method.parent) || !method.name || !ts.isIdentifier(method.name)) return null;
+    const stated = (method.parent.heritageClauses ?? []).flatMap((clause) => clause.types.map((base) => this.checker.getTypeAtLocation(base)));
+    // An interface the class stands for without saying so counts as well.
+    const structural = method.parent.name && this.facts.structural.get(this.checker.getSymbolAtLocation(method.parent.name));
+    for (const base of structural ? [...stated, this.checker.getDeclaredTypeOfSymbol(structural)] : stated) {
+      const member = base.getProperty(method.name.text);
+      const decl = member?.declarations?.[0];
+      if (!decl || !this.isOwnFile(decl.getSourceFile())) continue;
+      const signature = this.checker.getNonNullableType(this.checker.getTypeOfSymbolAtLocation(member, method)).getCallSignatures()[0];
+      if (signature) return signature;
+    }
+    return null;
+  }
+
+  // A parameter is as nullable as the one it overrides, which TypeScript does not hold a method to.
+  overridesNullable(node) {
+    if (!node.type || node.questionToken || !ts.isIdentifier(node.name)) return false;
+    const base = this.overridden(node.parent)?.parameters[node.parent.parameters.indexOf(node)];
+    if (!base) return false;
+    const wanted = this.checker.getTypeOfSymbolAtLocation(base, node);
+    const own = this.checker.getTypeAtLocation(node);
+    return wanted !== this.checker.getNonNullableType(wanted) && own === this.checker.getNonNullableType(own)
+      && !(own.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Any));
+  }
+
   parameterText(node) {
+    if (this.overridesNullable(node)) {
+      return `${this.slice(node.getStart(this.sf), node.name.end)}: ${this.nullable(this.emit(node.type))}${
+        node.initializer ? ` = ${this.emit(node.initializer)}` : ''}`;
+    }
     const text = this.plainParameterText(node);
     // A parameter a nested function writes to arrives under another name and is boxed in the body.
     return this.isBoxedParameter(node) ? text.replace(new RegExp(`\\b${node.name.text}\\b`), `${node.name.text}_`) : text;
@@ -1621,25 +2195,14 @@ class Porter {
 
   // The parameters a method leaves out of the one it overrides, which AnimaScript wants written.
   overriddenParameters(node) {
-    if (!ts.isClassLike(node.parent)) return [];
-    const stated = (node.parent.heritageClauses ?? []).flatMap((clause) => clause.types.map((base) => this.checker.getTypeAtLocation(base)));
-    // An interface the class stands for without saying so counts as well.
-    const structural = node.parent.name && this.facts.structural.get(this.checker.getSymbolAtLocation(node.parent.name));
-    for (const base of structural ? [...stated, this.checker.getDeclaredTypeOfSymbol(structural)] : stated) {
-      const member = base.getProperty(node.name.text);
-      const decl = member?.declarations?.[0];
-      if (!decl || !this.isOwnFile(decl.getSourceFile())) continue;
-      const signature = this.checker.getNonNullableType(this.checker.getTypeOfSymbolAtLocation(member, node)).getCallSignatures()[0];
-      const missing = signature?.parameters.slice(node.parameters.length) ?? [];
-      const out = missing.map((p) => {
-        const type = this.typeName(this.checker.getNonNullableType(this.checker.getTypeOfSymbolAtLocation(p, node)), node);
-        if (!type) return null;
-        const optional = p.valueDeclaration && ts.isParameter(p.valueDeclaration) && p.valueDeclaration.questionToken;
-        return optional ? this.optionalFieldLine(`_${p.name}`, type, '').slice(0, -1) : `_${p.name}: ${type}`;
-      });
-      if (!out.includes(null)) return out;
-    }
-    return [];
+    const missing = this.overridden(node)?.parameters.slice(node.parameters.length) ?? [];
+    const out = missing.map((p) => {
+      const type = this.typeName(this.checker.getNonNullableType(this.checker.getTypeOfSymbolAtLocation(p, node)), node);
+      if (!type) return null;
+      const optional = p.valueDeclaration && ts.isParameter(p.valueDeclaration) && p.valueDeclaration.questionToken;
+      return optional ? this.optionalFieldLine(`_${p.name}`, type, '').slice(0, -1) : `_${p.name}: ${type}`;
+    });
+    return out.includes(null) ? [] : out;
   }
 
   // A constant holding functions that call each other through `this` is one object of a class.
@@ -1707,6 +2270,12 @@ class Porter {
       if (!home) return `${name}Class`;
       this.useLocal(made.name, home.getSourceFile());
       return `${name}Class.widen<${made.name}>()`;
+    }
+    const named = enumValue(node, this.checker);
+    const home = named?.declarations.find(ts.isEnumDeclaration).getSourceFile();
+    if (home && this.isOwnFile(home)) {
+      this.useLocal(`${named.name}Members`, home);
+      return `${named.name}Members`;
     }
     if (symbol && this.boxed.has(symbol)) return `${name}.value`;
     if (symbol && this.methodOf.has(symbol)) return this.emitMethodUse(node, symbol);
@@ -1795,7 +2364,7 @@ class Porter {
       return node.exclamationToken && flags & ts.TypeFlags.StringLike ? `${head}: ${this.emit(node.type)} = '';` : this.emitChildren(node);
     }
     if (!init) return this.emitChildren(node);
-    const type = this.isNumber(init) ? 'f64'
+    const type = this.isNumber(init) ? this.enumName(this.checker.getTypeAtLocation(node.name)) ?? 'f64'
       : this.typeName(this.checker.getTypeAtLocation(node.name), node, true, node.name.text) ?? this.expressionType(init, node.name.text);
     if (!type) {
       this.report(node, `could not infer the type of '${node.name.text}'; annotate it`, true);
@@ -1845,6 +2414,14 @@ class Porter {
     // Text cast to a narrower kind of text is the same text, and a missing one stays missing where a cast would trap.
     const isText = (t) => !!(t.flags & ts.TypeFlags.StringLike) || (t.isUnion() && t.types.every((member) => member.flags & ts.TypeFlags.StringLike));
     if (isText(this.checker.getTypeFromTypeNode(type)) && isText(this.checker.getNonNullableType(given))) return this.emit(node.expression);
+    // A class cast to an interface it does not name is the code's word for it, which AnimaScript takes only unchecked.
+    const wantedType = this.checker.getTypeFromTypeNode(type);
+    while (ts.isAsExpression(inner) || ts.isParenthesizedExpression(inner)) inner = inner.expression;
+    const from = this.checker.getNonNullableType(this.checker.getTypeAtLocation(inner));
+    if (from.isClass() && this.facts.implemented.has(wantedType.symbol) && !this.isBaseInterface(wantedType.symbol)
+      && !this.checker.isTypeAssignableTo(from, wantedType)) {
+      return `changetype<${this.emit(type)}>(${this.emit(inner)})`;
+    }
     if (ts.isArrayTypeNode(type) && this.checker.isArrayType(given)) {
       const wanted = this.checker.getTypeFromTypeNode(type.elementType);
       if (this.hasGaps(given) && wanted === this.checker.getNonNullableType(wanted)) {
@@ -2069,7 +2646,7 @@ class Porter {
     let type = null;
     const checked = this.checker.getTypeAtLocation(node.name);
     if (checked.flags & ts.TypeFlags.NumberLike) {
-      type = 'f64';
+      type = this.enumName(checked) ?? 'f64';
     } else if (!init || init.kind === ts.SyntaxKind.NullKeyword || ts.isArrayLiteralExpression(init)
       || (ts.isIdentifier(init) && init.text === 'undefined')) {
       type = this.inferVariableType(node);
@@ -2080,6 +2657,9 @@ class Porter {
     } else if (ts.isObjectLiteralExpression(init)) {
       type = this.inferredDict(symbol) ?? this.usageType(symbol) ?? this.typeName(this.checker.getTypeAtLocation(node.name), node, true, name);
       if (!type) this.report(node, `'${name}' holds an object literal; declare a class for it`, true);
+    } else if (ts.isIdentifier(init) && this.startsNull(this.symbolOf(init), init) && this.provenThere(init, this.symbolOf(init))) {
+      // Started from a value shown to be there, it holds what TypeScript gave it and not a value that may be missing.
+      type = this.typeName(checked, node, true, name);
     }
     const annotation = type ? `: ${type}` : '';
     if (!init) return `${name}${annotation}${type ? ` = ${this.defaultValue(type)}` : ''}`;
@@ -2156,11 +2736,14 @@ class Porter {
   }
 
   isNumber(node) {
-    if (this.checker.getTypeAtLocation(node).flags & ts.TypeFlags.NumberLike) return true;
+    const type = this.checker.getTypeAtLocation(node);
+    if (type.flags & ts.TypeFlags.NumberLike || this.enumName(type, false)) return true;
     if (ts.isParenthesizedExpression(node)) return this.isNumber(node.expression);
     if (ts.isBinaryExpression(node) && [ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken,
       ts.SyntaxKind.SlashToken, ts.SyntaxKind.PercentToken].includes(node.operatorToken.kind)) {
-      return this.isNumber(node.left) && this.isNumber(node.right);
+      // A Json in arithmetic is read as a number.
+      const numeric = (operand) => this.isNumber(operand) || (this.isJson(operand) && !this.isString(operand === node.left ? node.right : node.left));
+      return numeric(node.left) && numeric(node.right);
     }
     // A variable declared bare takes its type from what is assigned to it.
     const decl = ts.isIdentifier(node) ? this.symbolOf(node)?.valueDeclaration : null;
@@ -2176,6 +2759,7 @@ class Porter {
   isBooleanish(node) {
     let inner = node;
     while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
+    if (ts.isPropertyAccessExpression(inner) && this.isMemberTest(inner)) return true;
     if (ts.isPrefixUnaryExpression(inner) && inner.operator === ts.SyntaxKind.ExclamationToken) return true;
     if (ts.isBinaryExpression(inner)) {
       const kind = inner.operatorToken.kind;
@@ -2199,7 +2783,11 @@ class Porter {
       this.usePixi('orElse');
       return `orElse(${this.emitNode(node)}${/\?\./.test(node.getText(this.sf)) ? ' ?? NaN' : ''}, 0) != 0`;
     }
-    if (bare.flags & ts.TypeFlags.StringLike) return `${type === bare ? this.parenthesized(node) : `(${this.emit(node)} ?? '')`} != ''`;
+    if (bare.flags & ts.TypeFlags.StringLike) {
+      if (type === bare) return `${this.parenthesized(node)} != ''`;
+      // Written so AnimaScript follows that a variable which passes is there.
+      return ts.isIdentifier(node) ? `(${this.emit(node)} != null && ${this.emit(node)} != '')` : `(${this.emit(node)} ?? '') != ''`;
+    }
     return `${this.parenthesized(node)} != null`;
   }
 
@@ -2239,6 +2827,10 @@ class Porter {
       || init.kind === ts.SyntaxKind.FalseKeyword || init.kind === ts.SyntaxKind.TrueKeyword;
     const fallback = param.initializer.getText();
     if (nothing && simple) return fallback;
+    // A default that makes a fresh value from nothing around it is made here instead.
+    const fresh = (value) => ts.isNumericLiteral(value) || ts.isStringLiteralLike(value)
+      || ((ts.isNewExpression(value) || ts.isArrayLiteralExpression(value)) && (value.arguments ?? value.elements ?? []).every(fresh));
+    if (nothing && param.getSourceFile() === this.sf && fresh(param.initializer)) return this.emit(param.initializer);
     if (flag && init.kind === ts.SyntaxKind.FalseKeyword) return null;
     if (!simple || flag) {
       this.report(node, `'${param.name.getText()}' does not fall back to its default when this is missing; pass the default here`);
@@ -2258,13 +2850,17 @@ class Porter {
 
   // A number where text is wanted, printed as JavaScript prints it.
   asText(node) {
-    const type = this.checker.getNonNullableType(this.checker.getTypeAtLocation(node));
+    const given = this.checker.getTypeAtLocation(node);
+    if (given.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) return given.flags & ts.TypeFlags.Null ? "'null'" : "'undefined'";
+    const type = this.checker.getNonNullableType(given);
     // JavaScript prints an object with no toString of its own this way.
     if (type.flags & ts.TypeFlags.Object && !this.checker.isArrayType(type) && !type.getCallSignatures().length
       && type.getProperty('toString')?.declarations?.every((d) => !this.isOwnFile(d.getSourceFile())) !== false
       && type.getSymbol()?.declarations?.every((d) => this.isOwnFile(d.getSourceFile()))) return "'[object Object]'";
     const emitted = this.emit(node);
     if (type.flags & ts.TypeFlags.BooleanLike) return `(${emitted} ? 'true' : 'false')`;
+    // JavaScript prints a chain that broke as undefined.
+    if (ts.isOptionalChain(node) && type.flags & ts.TypeFlags.StringLike) return `(${emitted} ?? 'undefined')`;
     if (!this.isNumber(node)) return emitted;
     this.usePixi('str');
     return `str(${emitted})`;
@@ -2330,7 +2926,7 @@ class Porter {
     if (kind === ts.SyntaxKind.EqualsToken && this.checker.getTypeAtLocation(node.left).flags & ts.TypeFlags.EnumLike
       && !(this.checker.getTypeAtLocation(node.right).flags & ts.TypeFlags.EnumLike) && this.isNumber(node.right)) {
       const target = this.checker.getTypeAtLocation(node.left);
-      const name = (target.aliasSymbol ?? target.symbol)?.name;
+      const name = this.enumName(target) ?? (target.aliasSymbol ?? target.symbol)?.name;
       if (name) return between(this.emit(node.left), `<${name}>${this.parenthesized(node.right)}`);
     }
     if (kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(node.left) && node.left.name.text === 'text'
@@ -2378,7 +2974,7 @@ class Porter {
       return `<f64><i32>${this.parenthesized(node.left)}`;
     }
     const bits = BITWISE.get(kind);
-    if (bits && this.isNumber(node.left) && this.isNumber(node.right)) {
+    if (bits && [node.left, node.right].every((operand) => this.isNumber(operand) || this.isJson(operand))) {
       this.usePixi('int32');
       const side = (operand) => `${bits.unsigned ? '<u32>' : ''}int32(${this.emit(operand)})`;
       const value = `<f64>(${side(node.left)} ${bits.operator} ${side(node.right)})`;
@@ -2454,7 +3050,7 @@ class Porter {
     if (init && ts.isElementAccessExpression(init)) {
       return this.isNumber(init.argumentExpression) && this.tolerantRead(init, this.checker.getTypeAtLocation(init.expression)) === 'at';
     }
-    if (init && ts.isCallExpression(init)) return !!this.takenHelper(init)?.endsWith('From');
+    if (init && ts.isCallExpression(init) && this.takenHelper(init)?.endsWith('From')) return true;
     const declared = this.checker.getTypeOfSymbol(symbol);
     const here = this.checker.getTypeAtLocation(use);
     return declared.isUnion() && declared.types.some((member) => member.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined))
@@ -2479,8 +3075,10 @@ class Porter {
       const last = ts.isBlock(statement) ? statement.statements.at(-1) : statement;
       return !!last && (ts.isReturnStatement(last) || ts.isThrowStatement(last) || ts.isContinueStatement(last) || ts.isBreakStatement(last));
     };
+    const there = (value) => !!value && this.checker.getNonNullableType(this.checker.getTypeAtLocation(value)) === this.checker.getTypeAtLocation(value);
     const assigns = (node) => (ts.isBinaryExpression(node) && names(node.left)
       && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment)
+      || (ts.isVariableDeclaration(node) && names(node.name) && !!node.type && there(node.initializer))
       || (!ts.isFunctionLike(node) && !!ts.forEachChild(node, assigns));
     for (let child = use, parent = use.parent; parent; child = parent, parent = parent.parent) {
       if (ts.isIfStatement(parent) && child !== parent.expression && shows(parent.expression, child === parent.thenStatement)) return true;
@@ -2490,20 +3088,41 @@ class Porter {
         if (kind === ts.SyntaxKind.AmpersandAmpersandToken && shows(parent.left, true)) return true;
         if (kind === ts.SyntaxKind.BarBarToken && shows(parent.left, false)) return true;
       }
-      if (ts.isBlock(parent) && parent.statements.slice(0, parent.statements.indexOf(child)).some((earlier) => assigns(earlier)
-        || (ts.isIfStatement(earlier) && !earlier.elseStatement && shows(earlier.expression, false) && leaves(earlier.thenStatement)))) return true;
+      if ((ts.isWhileStatement(parent) || ts.isForStatement(parent)) && child === parent.statement
+        && (parent.expression ?? parent.condition) && shows(parent.expression ?? parent.condition, true)) return true;
+      // A loop that assigns the variable forgets what was shown before it.
+      if (ts.isIterationStatement(parent, false) && assigns(parent)) return false;
+      if (!ts.isBlock(parent)) continue;
+      for (const earlier of parent.statements.slice(0, parent.statements.indexOf(child)).reverse()) {
+        if (ts.isIterationStatement(earlier, false) && assigns(earlier)) return false;
+        if (assigns(earlier) || (ts.isIfStatement(earlier) && !earlier.elseStatement && shows(earlier.expression, false)
+          && leaves(earlier.thenStatement))) return true;
+      }
     }
     return false;
   }
 
+  // A test of whether an object has an optional member of an interface that became a base class, which always has it.
+  isMemberTest(node) {
+    if (!this.isCondition(node)) return false;
+    const declared = this.checker.getSymbolAtLocation(node.name)?.declarations?.[0];
+    return !!declared?.questionToken && ts.isInterfaceDeclaration(declared.parent)
+      && this.isBaseInterface(this.checker.getSymbolAtLocation(declared.parent.name));
+  }
+
+  // A member upstream has and the Spine port leaves out, said by name where the compile would not.
+  reportMissingSpine(node) {
+    const owner = this.checker.getTypeAtLocation(node.expression).getSymbol();
+    if (!this.isSpine(owner) || this.checker.getSymbolAtLocation(node.name)) return;
+    if (ts.isIdentifier(node.expression) && this.expando.has(this.symbolOf(node.expression))) return;
+    this.report(node.name, `the Spine port has no '${owner.name}.${node.name.text}'`, true);
+  }
+
   emitPropertyAccess(node) {
+    this.reportMissingSpine(node);
     const called = ts.isCallExpression(node.parent) && node.parent.expression === node;
     const reads = !called && !ts.isPropertyAccessExpression(node.parent) && !this.isWriteTarget(node);
-    if (reads && this.isCondition(node)) {
-      const declared = this.checker.getSymbolAtLocation(node.name)?.declarations?.[0];
-      if (declared?.questionToken && ts.isInterfaceDeclaration(declared.parent)
-        && this.isBaseInterface(this.checker.getSymbolAtLocation(declared.parent.name))) return 'true';
-    }
+    if (reads && this.isMemberTest(node)) return 'true';
     if (reads && ts.isIdentifier(node.expression) && node.expression.text === 'Math') {
       // A Math function is not a value here, so one handed over becomes a function that calls it.
       const signature = this.checker.getTypeAtLocation(node).getCallSignatures()[0];
@@ -2568,10 +3187,17 @@ class Porter {
       && ['textures', 'animations', 'frames'].includes(node.expression.name.text);
     if (this.isString(argument) && (named || this.isAssetMap(node.expression))) return `${object}.get(${index})`;
     const objectType = this.checker.getTypeAtLocation(node.expression);
+    // A number the code goes on to compare with undefined is NaN when its key was never set, as a missing number is everywhere.
+    if (this.dictType(node.expression, false) === 'Dict<f64>' && !this.isWriteTarget(node) && this.isNullTested(node, false) && this.usePixi('dictNumber')) {
+      return `dictNumber(${object}, ${index})`;
+    }
+    if (this.isString(node.expression) && this.isNumber(argument) && !this.isWriteTarget(node)) {
+      return `${object}.charAt(${this.isIntExpression(argument) ? index : `<i32>${this.parenthesized(argument)}`})`;
+    }
     // A member reached by its name in brackets, usually to step past `private`.
     if (ts.isStringLiteral(argument) && /^[A-Za-z_$][\w$]*$/.test(argument.text) && !this.dictType(node.expression)
       && !this.checker.isArrayType(objectType) && objectType.getProperty(argument.text)) return `${object}.${argument.text}`;
-    const arrayLike = this.checker.isArrayType(objectType)
+    const arrayLike = this.checker.isArrayType(objectType) || objectType.getSymbol()?.name === 'ArrayLike'
       || (!!(objectType.flags & ts.TypeFlags.Any) && !!this.expressionType(node.expression)?.startsWith('Array<'))
       || (objectType.isUnion() && objectType.types.some((member) => this.checker.isArrayType(member)));
     // JavaScript reads past the end of a list as undefined, which `?.` then guards.
@@ -2597,6 +3223,7 @@ class Porter {
         && [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(parent.operator));
     if (written || !this.checker.isArrayType(listType) || this.indexInRange(node)) return null;
     const element = this.checker.getTypeArguments(listType)[0];
+    if (element && element.flags & ts.TypeFlags.Any && this.isJson(node)) return 'jsonAt';
     if (!element || element.flags & (ts.TypeFlags.Any | ts.TypeFlags.EnumLike)) return null;
     if (element !== this.checker.getNonNullableType(element)) return this.typeName(element, node, false) === 'f64' ? 'numberAt' : 'at';
     const name = this.typeName(element, node, false);
@@ -2643,9 +3270,9 @@ class Porter {
     return false;
   }
 
-  isNullTest(node) {
+  isNullTest(node, conditions = true) {
     const parent = node.parent;
-    if (this.isCondition(node) || (parent.questionDotToken && parent.expression === node)) return true;
+    if ((conditions && this.isCondition(node)) || (parent.questionDotToken && parent.expression === node)) return true;
     if (!ts.isBinaryExpression(parent)) return false;
     const other = parent.left === node ? parent.right : parent.left;
     const kind = parent.operatorToken.kind;
@@ -2655,8 +3282,8 @@ class Porter {
   }
 
   // Whether a read's value is checked for being there, at once or through the variable it starts.
-  isNullTested(node) {
-    if (this.isNullTest(node)) return true;
+  isNullTested(node, conditions = true) {
+    if (this.isNullTest(node, conditions)) return true;
     const decl = node.parent;
     if (!ts.isVariableDeclaration(decl) || decl.initializer !== node || decl.type || !ts.isIdentifier(decl.name)) return false;
     const symbol = this.checker.getSymbolAtLocation(decl.name);
@@ -2665,7 +3292,7 @@ class Porter {
     let found = false;
     const visit = (child) => {
       if (found) return;
-      if (ts.isIdentifier(child) && child !== decl.name && this.checker.getSymbolAtLocation(child) === symbol && this.isNullTest(child)) found = true;
+      if (ts.isIdentifier(child) && child !== decl.name && this.checker.getSymbolAtLocation(child) === symbol && this.isNullTest(child, conditions)) found = true;
       else ts.forEachChild(child, visit);
     };
     if (scope) visit(scope);
@@ -2937,6 +3564,10 @@ class Porter {
       this.following.length = 0;
     }
     if (this.isGsapCall(node)) return this.emitGsapCall(node);
+    // Array<T>(n) makes a list with or without `new`.
+    if (ts.isIdentifier(callee) && callee.text === 'Array' && node.typeArguments?.length === 1) {
+      return `new ${this.emitChildren(node)}`;
+    }
     const taken = this.emitTaken(node);
     if (taken) return taken;
     if (ts.isPropertyAccessExpression(callee) && callee.expression.getText(this.sf) === 'console' && node.arguments.length > 1) {
@@ -2969,6 +3600,20 @@ class Porter {
       if (method === 'toString' && this.isNumber(callee.expression) && node.arguments.length === 0) {
         this.usePixi('str');
         return `str(${this.emit(callee.expression)})`;
+      }
+      // A split on a regular expression that only lists plain separators.
+      if (method === 'split' && node.arguments.length === 1 && ts.isRegularExpressionLiteral(node.arguments[0]) && this.isString(callee.expression)) {
+        const source = node.arguments[0].text;
+        const parts = source.endsWith('/') ? source.slice(1, -1).split('|') : [];
+        if (parts.length > 0 && parts.every((part) => /^(?:[^\\^$.*+?()[\]{}|'\n]|\\[rnt])+$/.test(part)) && this.usePixi('splitAny')) {
+          return `splitAny(${this.emit(callee.expression)}, [${parts.map((part) => `'${part}'`).join(', ')}])`;
+        }
+      }
+      // A list's find answers undefined when nothing passes, which the library's find answers as null.
+      const test = node.arguments[0];
+      if (method === 'find' && node.arguments.length === 1 && this.checker.isArrayType(this.checker.getTypeAtLocation(callee.expression))
+        && ts.isArrowFunction(test) && test.parameters.length === 1 && ts.isIdentifier(test.parameters[0].name) && this.usePixi('find')) {
+        return `find(${this.emit(callee.expression)}, (${test.parameters[0].name.text}) => ${this.emit(test.body)})`;
       }
       // A Map answers undefined for a key it lacks in JavaScript and traps here, so only `get(key)!` reads it bare.
       if (method === 'get' && node.arguments.length === 1 && !ts.isNonNullExpression(node.parent) && !ts.isExpressionStatement(node.parent)) {
@@ -3040,7 +3685,7 @@ class Porter {
       if (CONTEXT_TRANSFORMS.has(method) && this.checker.getTypeAtLocation(callee.expression).getSymbol()?.name === 'GraphicsContext') {
         return `${this.emit(callee.expression)}.${method}Transform(${node.arguments.map((a) => this.emit(a)).join(', ')})`;
       }
-      if (method === 'addListener' || method === 'removeListener') {
+      if ((method === 'addListener' || method === 'removeListener') && !this.isSpine(this.checker.getSymbolAtLocation(callee.name))) {
         const renamed = method === 'addListener' ? 'on' : 'off';
         const args = node.arguments.map((a) => this.emit(a)).join(', ');
         return `${this.emit(callee.expression)}.${renamed}(${args})`;
@@ -3231,14 +3876,24 @@ class Porter {
   }
 
   emitNew(node) {
+    const made = aliased(this.checker, this.checker.getSymbolAtLocation(node.expression))?.valueDeclaration;
+    const own = !!made && this.isOwnFile(made.getSourceFile());
+    // A class the project declares is made as written, whatever the library makes by that name.
+    if (own && ts.isClassLike(made) && !this.expandoTarget(node)) return this.emitChildren(node);
     const className = ts.isIdentifier(node.expression) ? node.expression.text : '';
     const args = node.arguments ?? [];
     const target = this.expandoTarget(node);
     const signal = className === 'Signal' && this.emitSignal(node, this.checker.getTypeAtLocation(node));
     if (signal) return `new ${signal}()`;
-    const made = aliased(this.checker, this.checker.getSymbolAtLocation(node.expression))?.valueDeclaration;
-    if (made && this.isOwnFile(made.getSourceFile()) && !ts.isClassLike(made) && args.length === 0) {
-      return `${this.emit(node.expression)}.create()`;
+    if (own && args.length === 0) return `${this.emit(node.expression)}.create()`;
+    if (className === 'Array' && node.typeArguments?.length === 1 && args.length <= 1 && args.every((a) => this.isNumber(a))) {
+      // A list made for a slot whose items may be missing holds items that may be missing.
+      const wanted = this.checker.getContextualType(node);
+      const slot = wanted && this.typeName(this.checker.getNonNullableType(wanted), node, false);
+      const written = `Array<${this.emit(node.typeArguments[0])}>`;
+      const type = slot === `Array<${this.nullable(this.emit(node.typeArguments[0]))}>` ? slot : written;
+      const size = !args.length ? '' : this.isIntExpression(args[0]) ? this.emit(args[0]) : `<i32>${this.parenthesized(args[0])}`;
+      return `new ${type}(${size})`;
     }
     if (className === 'Map' && args.length === 1 && this.checker.getTypeAtLocation(args[0]).symbol?.name === 'Map') {
       this.usePixi('mapOf');
@@ -3254,6 +3909,10 @@ class Porter {
       const wanted = this.checker.getContextualType(node);
       const type = (wanted && this.typeName(this.checker.getNonNullableType(wanted), node)) ?? this.typeName(this.checker.getTypeAtLocation(node), node);
       if (type) return `new ${type}(${args.map((a) => this.emit(a)).join(', ')})`;
+    }
+    // Spine takes its skeleton data alone or in its options, and here always in them.
+    if (className === 'Spine' && args.length === 1 && this.checker.getTypeAtLocation(args[0]).getSymbol()?.name === 'SkeletonData') {
+      return `new Spine({ skeletonData: ${this.emit(args[0])} })`;
     }
     if (className === 'Sprite' && args.length === 1 && !ts.isObjectLiteralExpression(args[0])) {
       return target ? `new ${target}({ texture: ${this.emit(args[0])} })` : `Sprite.from(${this.emit(args[0])})`;
@@ -3337,7 +3996,7 @@ class Porter {
         parts.push(name);
         return;
       }
-      if (param.type && param.type.kind !== ts.SyntaxKind.AnyKeyword) {
+      if (param.type && !writesAny(param.type)) {
         const written = this.emit(param.type);
         // An optional parameter is one with a default here.
         parts.push(param.questionToken && !init ? this.optionalFieldLine(name, written, '').slice(0, -1) : `${name}: ${written}${init}`);
@@ -3348,6 +4007,7 @@ class Porter {
         return;
       }
       let type = this.typeName(this.checker.getTypeAtLocation(param), param);
+      if (!type && param.type) type = this.anyParameter(param);
       if (!type) type = this.inferParameterType(fn, index);
       if (!type) type = this.slotParams.get(fn)?.[index]?.type ?? null;
       if (type) this.registerType(type);
@@ -3376,19 +4036,24 @@ class Porter {
   }
 
   inferParameterType(fn, index) {
+    return this.handedTypes(fn, index, true)[0] ?? null;
+  }
+
+  // The types this file's calls of a function hand one of its parameters; `first` stops at the first one known.
+  handedTypes(fn, index, first = false) {
     const symbol = fn.name ? this.checker.getSymbolAtLocation(fn.name)
       : ts.isVariableDeclaration(fn.parent) ? this.checker.getSymbolAtLocation(fn.parent.name) : null;
-    if (!symbol) return null;
-    let found = null;
+    const found = [];
     const visit = (node) => {
-      if (found) return;
+      if (first && found[0]) return;
       if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && this.symbolOf(node.expression) === symbol
         && node.arguments[index]) {
-        found = this.expressionType(node.arguments[index]);
+        const type = this.expressionType(node.arguments[index]);
+        if (type || !first) found.push(type);
       }
       ts.forEachChild(node, visit);
     };
-    visit(this.sf);
+    if (symbol) visit(this.sf);
     return found;
   }
 
@@ -4019,9 +4684,20 @@ class Porter {
       if (!ts.isImportDeclaration(statement)) continue;
       const module = statement.moduleSpecifier.text;
       const bindings = statement.importClause?.namedBindings;
-      const spine = module.startsWith('@esotericsoftware/spine-pixi');
-      if (spine) this.report(statement, 'Spine has no port; what is imported here is a stand-in that draws nothing', true);
-      if (module === 'pixi.js' || module.startsWith('pixi-filters') || module.startsWith('@pixi/') || spine) {
+      if (module.startsWith('@esotericsoftware/spine-')) {
+        // Spine is a library of its own, under its own licence, beside lib.
+        if (bindings && ts.isNamedImports(bindings)) {
+          for (const element of bindings.elements) {
+            const name = (element.propertyName ?? element.name).text;
+            if (!aliased(this.checker, this.checker.getSymbolAtLocation(element.name))?.declarations) {
+              this.report(element, `the Spine port has no '${name}'`, true);
+            }
+            if (!statement.importClause.isTypeOnly && !element.isTypeOnly) this.spineImports.add(name);
+          }
+        } else if (statement.importClause) {
+          this.report(statement, 'only named imports from Spine port mechanically', true);
+        }
+      } else if (module === 'pixi.js' || module.startsWith('pixi-filters') || module.startsWith('@pixi/')) {
         if (bindings && ts.isNamedImports(bindings)) {
           for (const element of bindings.elements) {
             const name = (element.propertyName ?? element.name).text;
@@ -4057,14 +4733,24 @@ class Porter {
           : 'only named imports port mechanically', true);
         this.otherImports.push(`// ${statement.getText(this.sf)}`);
       } else if (module.startsWith('.')) {
-        for (const element of bindings.elements) this.importedNames.add(element.name.text);
-        this.otherImports.push(statement.getText(this.sf).replace(/\.(ts|js)(['"])/, '$2')
-          .replace(/^import\s+type\b/, 'import').replace(/([{,]\s*)type\s+(?=\w)/g, '$1'));
+        const kept = bindings.elements.filter((element) => !this.isDictInterface(aliased(this.checker, this.checker.getSymbolAtLocation(element.name))));
+        for (const element of kept) this.importedNames.add(element.name.text);
+        if (kept.length === bindings.elements.length) {
+          this.otherImports.push(this.withoutTypeMarks(statement).replace(/^import\s+type\b/, 'import'));
+        } else if (kept.length > 0) {
+          this.otherImports.push(`import { ${kept.map((element) => element.getText(this.sf).replace(/^type\s+/, '')).join(', ')} } from ${
+            this.withoutTypeMarks(statement.moduleSpecifier)};`);
+        }
       } else {
         this.report(statement, `'${module}' has no AnimaScript port; replace what it does`, true);
         this.otherImports.push(`// ${statement.getText(this.sf)}`);
       }
     }
+  }
+
+  // An import or export of another file, without the file extension and the `type` marks AnimaScript does not have.
+  withoutTypeMarks(statement) {
+    return statement.getText(this.sf).replace(/\.(ts|js)(['"])/, '$2').replace(/([{,]\s*)type\s+(?=\w)/g, '$1');
   }
 
   reindent(code, sourceUnit, baseDepth) {
@@ -4117,20 +4803,30 @@ class Porter {
     this.resolveMembers();
     const unit = this.unit;
     if (!module) this.extraPixi.add('PixiMain');
-    const leadingComment = this.slice(0, this.sf.statements[0]?.getStart(this.sf) ?? 0).trimEnd();
+    // What opens the file stays at the top; a comment right above the first statement is that statement's.
+    const first = this.sf.statements[0];
+    const start = first?.getStart(this.sf) ?? 0;
+    let cut = start;
+    const comments = first && !ts.isImportDeclaration(first) ? ts.getLeadingCommentRanges(this.text, 0) ?? [] : [];
+    for (let i = comments.length - 1; i >= 0 && !/\n\s*\n/.test(this.slice(comments[i].end, cut)); i--) cut = comments[i].pos;
+    const leadingComment = this.slice(0, cut).trimEnd();
+    const full = (s) => (s === first ? this.slice(cut, start) + this.emit(s) : this.full(s));
     const top = outer.filter((s) => module || entry || isType(s))
-      .map((s) => this.reindent(this.full(s).replace(/^\n+/, ''), unit, 0));
+      .map((s) => this.reindent(full(s).replace(/^\n+/, ''), unit, 0));
     const isMethod = (s) => this.methods.has(s) || (ts.isVariableStatement(s)
       && s.declarationList.declarations.every((d) => this.methodOf.has(this.checker.getSymbolAtLocation(d.name))));
-    const body = this.reindent(program.filter((s) => !isMethod(s)).map((s) => this.full(s)).join('').replace(/^\n+/, '').trimEnd(),
+    const body = this.reindent(program.filter((s) => !isMethod(s)).map(full).join('').replace(/^\n+/, '').trimEnd(),
       unit, entry ? 1 : 2);
     const methods = [...this.methods.keys()].map((fn) => this.reindent(this.emitMethod(fn, unit), unit, entry ? 0 : 1));
     const declared = new Set(this.sf.statements.map((s) => s.name?.text).filter(Boolean));
-    const pixiNames = [...new Set([...this.pixiImports, ...this.extraPixi])].filter((name) => !declared.has(name))
-      .sort((a, b) => a.localeCompare(b));
+    const pixiNames = [...new Set([...this.pixiImports, ...this.extraPixi])]
+      .filter((name) => !declared.has(name) && !this.spineImports.has(name)).sort((a, b) => a.localeCompare(b));
     const lines = [];
     if (leadingComment) lines.push(leadingComment);
     if (pixiNames.length > 0) lines.push(`import { ${pixiNames.join(', ')} } from '${this.libPath}';`);
+    if (this.spineImports.size > 0) {
+      lines.push(`import { ${[...this.spineImports].sort().join(', ')} } from '${this.libPath.replace(/lib\/pixi$/, 'spine/index')}';`);
+    }
     for (const [module, names] of [...this.riveImports].sort()) {
       lines.push(`import { ${[...names].sort().join(', ')} } from '${module}';`);
     }
@@ -4159,8 +4855,9 @@ class Porter {
     const code = `${lines.join('\n')}\n`;
     this.diagnostics.sort((a, b) => a.line - b.line || a.column - b.column);
     // A dropped `extends` clause leaves its space behind.
-    const tidy = code.replace(/^\n+/, '').replace(/\n{3,}/g, '\n\n').replace(/^((?:export )?class \w+) {2,}/gm, '$1 ');
-    return { code: tidy, diagnostics: this.diagnostics, entry: !module };
+    const tidy = code.replace(/^\n+/, '').replace(/\n{3,}/g, '\n\n').replace(/^((?:export )?class \w+) {2,}/gm, '$1 ')
+      .replace(/^(export \* from .*;)\n\n(?=export \* from )/gm, '$1\n');
+    return { code: tidy, diagnostics: this.diagnostics, entry: !module, spine: this.spineImports.size > 0 };
   }
 }
 
@@ -4187,12 +4884,69 @@ function copyAssets(from, to) {
   fs.mkdirSync(to, { recursive: true });
   for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
     if (entry.name.startsWith('.')) continue;
-    const name = entry.name.replace(/\{[^}]*\}/g, '');
+    // A blob is named without its last extension, which is all that tells a Spine atlas or binary from the skeleton's JSON.
+    const name = entry.name.replace(/\{[^}]*\}/g, '').replace(/\.atlas$/, '.atlas.txt').replace(/\.skel$/, '.skel.bin');
     // CSS matches a font family whatever its case; the library looks one up lowercased.
     const target = path.join(to, /\.(ttf|otf|woff2?)$/i.test(name) ? name.toLowerCase() : name);
     if (entry.isDirectory()) copyAssets(path.join(from, entry.name), target);
     else fs.copyFileSync(path.join(from, entry.name), target);
   }
+  for (const name of fs.readdirSync(to)) {
+    if (name.endsWith('.atlas.txt')) straightenAtlas(path.join(to, name));
+  }
+}
+
+// An image is drawn here as one with straight alpha, so a Spine atlas page saved premultiplied is rewritten as one.
+function straightenAtlas(file) {
+  let page = null;
+  const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/).map((line, i, all) => {
+    if (line.trim() && (i === 0 || !all[i - 1].trim())) page = path.join(path.dirname(file), line.trim());
+    return /^\s*pma\s*:\s*true\s*$/.test(line) && page && fs.existsSync(page) && straightenPng(page) ? 'pma:false' : line;
+  });
+  fs.writeFileSync(file, lines.join('\n'));
+}
+
+// Divides the alpha out of an 8 bit RGBA PNG's colours; false for a PNG of another kind, which is left alone.
+function straightenPng(file) {
+  const png = fs.readFileSync(file);
+  const chunks = [];
+  for (let at = 8; at < png.length; at += chunks.at(-1).data.length + 12) {
+    chunks.push({ type: png.toString('latin1', at + 4, at + 8), data: png.subarray(at + 8, at + 8 + png.readUInt32BE(at)) });
+  }
+  const header = chunks[0].data;
+  if (header[8] !== 8 || header[9] !== 6 || header[12] !== 0) return false;
+  const stride = header.readUInt32BE(0) * 4;
+  const raw = zlib.inflateSync(Buffer.concat(chunks.filter((chunk) => chunk.type === 'IDAT').map((chunk) => chunk.data)));
+  const straight = Buffer.alloc(raw.length);
+  let above = Buffer.alloc(stride);
+  for (let start = 0; start < raw.length; start += stride + 1) {
+    const line = raw.subarray(start + 1, start + 1 + stride);
+    for (let x = 0; x < stride; x++) {
+      const a = x >= 4 ? line[x - 4] : 0;
+      const b = above[x];
+      const c = x >= 4 ? above[x - 4] : 0;
+      const near = (v) => Math.abs(a + b - c - v);
+      const paeth = near(a) <= near(b) && near(a) <= near(c) ? a : near(b) <= near(c) ? b : c;
+      line[x] = (line[x] + [0, a, b, (a + b) >> 1, paeth][raw[start]]) & 255;
+    }
+    for (let x = 0; x < stride; x++) {
+      const alpha = line[x | 3];
+      straight[start + 1 + x] = x % 4 === 3 || alpha === 0 ? line[x] : Math.min(255, Math.round(line[x] * 255 / alpha));
+    }
+    above = line;
+  }
+  const first = chunks.findIndex((chunk) => chunk.type === 'IDAT');
+  const kept = chunks.filter((chunk) => chunk.type !== 'IDAT');
+  kept.splice(first, 0, { type: 'IDAT', data: zlib.deflateSync(straight) });
+  fs.writeFileSync(file, Buffer.concat([png.subarray(0, 8), ...kept.flatMap(({ type, data }) => {
+    const sized = Buffer.alloc(8 + data.length + 4);
+    sized.writeUInt32BE(data.length, 0);
+    sized.write(type, 4, 'latin1');
+    data.copy(sized, 8);
+    sized.writeUInt32BE(zlib.crc32(sized.subarray(4, 8 + data.length)), 8 + data.length);
+    return [sized];
+  })]));
+  return true;
 }
 
 const IMAGE_FILE = /\.(png|jpe?g|webp|svg)$/i;
@@ -4257,6 +5011,7 @@ function portProject(sourceDir, outDir, flags) {
   }
   let fatal = 0;
   let checks = 0;
+  let spine = false;
   const files = sourceFiles(sourceDir);
   const entryFile = flags.entry ?? findProgram(sourceDir, files);
   const entry = entryFile?.replace(/\.(ts|tsx|js|mjs)$/, '');
@@ -4267,10 +5022,13 @@ function portProject(sourceDir, outDir, flags) {
     const result = portFile(path.join(sourceDir, file), { libPath: up.startsWith('.') ? up : `./${up}`, entry: file === entryFile, program });
     fs.mkdirSync(path.dirname(path.join(outDir, target)), { recursive: true });
     fs.writeFileSync(path.join(outDir, target), result.code);
+    spine ||= result.spine;
     const failed = printDiagnostics(file, result.diagnostics);
     fatal += failed;
     checks += result.diagnostics.length - failed;
   }
+  // Spine has a licence of its own, so only a project that uses it gets it.
+  if (spine) fs.cpSync(SPINE_DIR, path.join(outDir, 'spine'), { recursive: true, filter: (from) => from !== path.join(SPINE_DIR, 'port') });
   const config = path.join(outDir, 'rive.yaml');
   if (!fs.existsSync(config)) {
     fs.writeFileSync(config, [

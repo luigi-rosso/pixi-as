@@ -148,6 +148,8 @@ export class Container extends Tweenable {
     isRenderGroup: bool = false;
     roundPixels: bool = false;
     cullable: bool = false;
+    // Off for a child its parent draws at a place of its own rather than after its own content.
+    includeInBuild: bool = true;
     visible: bool = true;
     renderable: bool = true;
     children: Array<Container> = [];
@@ -675,7 +677,7 @@ export class Container extends Tweenable {
         // only when that can matter, which drawing never does here.
         let list = this.children;
         for (let i = 0; i < list.length; i++) {
-            list[i].render(renderer, blend);
+            if (list[i].includeInBuild) list[i].render(renderer, blend);
         }
         if (faded) OpacityScope.depth--;
     }

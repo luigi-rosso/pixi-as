@@ -28,8 +28,11 @@ hand edits, and the ones that compile are rendered and compared with PixiJS's re
 - PixiJS's open game [Puzzling Potions](https://github.com/pixijs/open-games/tree/main/puzzling-potions) (64 files,
   7,000 lines, a match three with GSAP's `CustomEase`, `@pixi/ui`, `@pixi/sound`, Spine and AssetPack) ports and
   plays from the home screen through a game to the results, with its popups. The tool ports 59 of its files; 5 are
-  rewritten by hand and 15 small edits finish the rest. Its two Spine animations are not drawn.
-  [A second game](#a-second-game-puzzling-potions) says what those were.
+  rewritten by hand and 16 small edits finish the rest. [A second game](#a-second-game-puzzling-potions) says what
+  those were.
+- Esoteric Software's Spine runtime (`spine-core` 4.2, 43 files, 13,000 lines) ports with the tool and 29 recorded
+  edits, and poses the skeletons it was checked on as upstream does to 1e-13. It is in [`spine/`](#spine), under
+  Spine's own licence, and draws Puzzling Potions' dragon and cauldron.
 
 What is missing is listed under [Coverage](#coverage).
 
@@ -173,9 +176,27 @@ declares and exports things stays a module.
 - `return new Promise((resolve) => ...)`, `[a, b] = [b, a]`, `this['member']`, a parameter a nested function writes
   to, `String(x)`, `Boolean(x)`, and a `Record` with number keys.
 - A listener or interface method that takes fewer parameters than its slot hands over.
+- `any` to `Json` (`lib/json.as`): a value parsed from JSON or declared `any` is read by key and index and as the
+  type of the place it stands in, `JSON.parse` is `Json.parse`, and a field or parameter typed `any` that is only
+  ever handed one type is that type.
+- An enum read by name or passed around (`Kind[name]`, `lookup(Kind, name)`) to a `KindMembers` dictionary beside
+  it, and a plain number where an enum is wanted to a cast.
+- A variable that may be missing, tested before a loop that assigns it: AnimaScript forgets the test there, so the
+  reads TypeScript knows are safe take `!`.
+- Labelled `break` and `continue` to a flag each loop on the way out passes on.
+- `text[i]`, `split` on a regular expression of plain separators, places in text, lists and a `DataView` as
+  integers, `list.find`, `Number`, `String` and `Boolean` written as types, and unions of lists and typed arrays of
+  numbers to a list of numbers.
+- An interface that is one index signature to `Dict<T>`, and a dictionary of numbers read for a key that may be
+  missing to `NaN` when it is.
+- `export * from`, sources indented with tabs, a file's opening comment kept at the top once, and a name the
+  project declares winning over the library's name for something else.
+- Imports of `@esotericsoftware/spine-pixi-v8` and `spine-core` to `spine/index`, with `spine/` copied into the
+  project, a skeleton's `.atlas` and `.skel` assets named apart from its JSON, and `new Spine(skeletonData)` to
+  the options form. A Spine name or member the port does not have is reported by name.
 
 It reports and leaves for you: imports of other npm packages and JSON files, `try`/`catch`, union types with no
-shared base class, `any` it cannot resolve, statics read through a class value, DOM calls beyond the few the
+shared base class, `any` as a generic's type argument, `implements` of a class, statics read through a class value, DOM calls beyond the few the
 library stands in for, and library members that do not exist yet.
 
 ## Coverage
@@ -205,7 +226,7 @@ library stands in for, and library members that do not exist yet.
 | `@pixi/ui`: `Button`, `ButtonContainer`, `FancyButton`, `Switcher`, `CheckBox`, `List`, `RadioGroup`, `ProgressBar`, `Slider` | yes, in `lib/ui.as`; written from the package's documented behaviour, not checked against its source |
 | `@pixi/sound`: `sound.add`, `play`, `stop`, volume, mute, loop, `Sound.from` | yes, in `lib/sound.as`, for wav, mp3 and flac; `speed` is not supported |
 | `typed-signals`: `Signal` with `connect`, `emit`, `disconnect` | yes, as `Signal0` to `Signal3` by the count of arguments |
-| Spine (`@esotericsoftware/spine-pixi-v8`) | no; `Spine` is a stand-in in `lib/spine.as` that draws nothing, so a game that uses it runs without its skeletons |
+| Spine (`@esotericsoftware/spine-pixi-v8`, `spine-core` 4.2) | yes, in `spine/` and not `lib/`, under Spine's own licence: skeleton JSON and binary, atlases, region and mesh attachments, every timeline and constraint, clipping, skins, `AnimationState` with mixing and listeners, slot colours and blend modes, slot objects; no dark tint. See [Spine](#spine) |
 | `ParticleContainer` as its own class, video, GIF, `DOMContainer`, `cacheAsTexture` | not yet; `cacheAsTexture` is accepted and does nothing |
 
 ### GSAP
@@ -308,7 +329,7 @@ Written by hand:
 - `utils/throttle.ts`: a `Record<string, unknown>` of timeout handles. Here a list of the names still waiting.
 - `ui/Label.ts`: a `Text` whose style is the game's defaults spread under the caller's `TextStyle` or options.
 
-Edited after the tool, 15 replacements over 9 files:
+Edited after the tool, 16 replacements over 10 files:
 
 - A table of classes built with arguments (`new availableSpecials[name](match3, type)`), now a function.
 - A static read through a class value (`ctor.assetBundles`), now looked up by the class's name.
@@ -317,15 +338,35 @@ Edited after the tool, 15 replacements over 9 files:
 - A reach into a tween's private promise (`tween['_prom']()`), now `tween.settle()`.
 - A `name` field and a `tint` accessor declared over the library's own.
 - `tileTransform.rotation`, here `tileRotation`, and the version number Vite defines at build time.
+- A test of the stats read back from storage, which the hand written storage answers as the stats themselves.
 
-The dragon and the cauldron are Spine animations and are not drawn; everything placed on them is. Checked the same
-way as Bubbo Bubbo: played headless by scripted pointer events through the home screen, a game with matches, the
-results, and the settings and pause popups.
+The dragon and the cauldron are Spine animations, drawn and animated by [`spine/`](#spine); the timer on the
+cauldron follows its bone. Checked the same way as Bubbo Bubbo: played headless by scripted pointer events through
+the home screen, a game with matches, the results, and the settings and pause popups.
+
+## Spine
+
+`spine/` is Esoteric Software's Spine runtime in AnimaScript: `spine-core` 4.2 ported by `tools/port.mjs` with the
+edits recorded in `spine/port/edits.mjs`, and a `Spine` display object written by hand that draws a skeleton's
+triangles as `lib/mesh.as` draws a mesh's. It is kept out of `lib/` because it is **not MIT**: it is under the Spine
+Runtimes License, which asks every user of a product that includes it to have their own Spine Editor licence. The
+tool copies it into a project only when the project's source imports Spine.
+
+```ts
+import { Spine } from '@esotericsoftware/spine-pixi-v8';
+
+const dragon = Spine.from({ skeleton: 'common/dragon-skeleton.json', atlas: 'common/dragon-skeleton.atlas' });
+dragon.state.setAnimation(0, 'dragon-idle', true);
+```
+
+[`spine/README.md`](spine/README.md) has the licence terms, what is covered and checked, how the skeleton and atlas
+files are named in a project, what a frame of a skeleton costs, and how to regenerate the port from upstream.
 
 ## Layout
 
 ```
 lib/        the library; lib/pixi.as exports all of it
+spine/      the Spine runtime, under its own licence; spine/index.as exports all of it
 tools/      port.mjs, the porting tool; examples.mjs, the scoreboard
 examples/   official PixiJS examples as the tool ported them, and their assets
 samples/    TypeScript sources to try the tool on, and what finishes Bubbo Bubbo and Puzzling Potions by hand
@@ -349,3 +390,6 @@ one that fails, and with `--shots` renders each one that compiles to `build/port
 
 MIT, as PixiJS is. `LICENSE` keeps the PixiJS authors' copyright. The example images under `examples/assets` come
 from the PixiJS examples. Arimo is under the SIL Open Font License (`fonts/arimo-OFL.txt`).
+
+`spine/` is the exception: it is derived from the Spine Runtimes and is under the Spine Runtimes License
+(`spine/LICENSE`), not MIT.

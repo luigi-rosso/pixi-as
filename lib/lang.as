@@ -90,6 +90,28 @@ export function shiftNumber(items: Array<f64>): f64 {
     return items.length > 0 ? items.shift() : NaN;
 }
 
+// `text.split(/a|b/)`: cut at whichever separator stands at each place, the one listed first winning.
+export function splitAny(text: string, separators: Array<string>): Array<string> {
+    let out: Array<string> = [];
+    let start = 0;
+    let i = 0;
+    while (i < text.length) {
+        let length = 0;
+        for (let s = 0; s < separators.length && length == 0; s++) {
+            if (text.startsWith(separators[s], i)) length = separators[s].length;
+        }
+        if (length == 0) {
+            i++;
+            continue;
+        }
+        out.push(text.substring(start, i));
+        i += length;
+        start = i;
+    }
+    out.push(text.substring(start));
+    return out;
+}
+
 // A list without its gaps.
 export function compact<T>(items: Array<T?>): Array<T> {
     let out: Array<T> = [];
